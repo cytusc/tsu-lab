@@ -657,6 +657,9 @@ func splice(a io.ReadWriteCloser, b net.Conn) {
 	done := make(chan struct{}, 2)
 	cp := func(dst io.Writer, src io.Reader, closeDst func()) {
 		if _, err := io.Copy(dst, src); err != nil {
+			if stream, ok := b.(interface{ Abort() }); ok {
+				stream.Abort()
+			}
 			_ = a.Close()
 			_ = b.Close()
 		} else {
