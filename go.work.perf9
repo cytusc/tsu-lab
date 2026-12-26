@@ -1,0 +1,10 @@
+// Check out cytusc/tsubasa at perf/v310.34-perf.9 beside this checkout.
+// Set GOWORK to the absolute path of this file when building the trial core.
+go 1.27.3
+
+use (
+	.
+	../tsubasa
+)
+
+replace github.com/AFK-in-RL/tsubasa v1.310.34 => ../tsubasa
