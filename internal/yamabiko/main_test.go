@@ -8,6 +8,26 @@ import (
 	"github.com/AFK-in-RL/tsubasa/conf"
 )
 
+func TestConnWindowFor(t *testing.T) {
+	for _, tc := range []struct {
+		os, arch          string
+		procs             int
+		set, memory, want int64
+	}{
+		{"linux", "arm64", 4, 0, 512, 12},
+		{"linux", "arm64", 4, 64, 512, 64},
+		{"linux", "arm64", 4, 0, 32, 8},
+		{"linux", "arm64", 8, 0, 512, 0},
+		{"linux", "amd64", 4, 0, 512, 0},
+		{"windows", "arm64", 4, 0, 512, 0},
+		{"windows", "amd64", 4, 0, 64, 16},
+	} {
+		if got := connWindowFor(uint64(tc.set)<<20, tc.memory<<20, tc.os, tc.arch, tc.procs); got != uint64(tc.want)<<20 {
+			t.Errorf("%+v got %d bytes", tc, got)
+		}
+	}
+}
+
 func TestParseExits(t *testing.T) {
 	// exits + active: active must be moved first (numeric addrs avoid DNS).
 	d, err := conf.Parse([]byte("exits = [\"tokyo=127.0.0.1:15300\", \"osaka=127.0.0.2:15300\"]\nactive = \"osaka\"\n"))

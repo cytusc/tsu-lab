@@ -111,14 +111,17 @@ func sendBufferFor(limit int64) int {
 	return int(max(limit/32, 64<<10))
 }
 
-// connWindowFor is how far ahead of what is read the streams of a stream
-// connection may be sent, all together, in a process told to keep within
-// limit bytes (see sendBufferFor): a quarter of the limit, where that is
-// less than the stream layer's own 32 MB (0 leaves it), and never less than
-// the least a configuration may set. Downloads run ahead of their readers
-// by up to that much, half of it each at the most.
-func connWindowFor(limit int64) uint64 {
+// Keep explicit credit and tighter memory budgets. On small Linux ARM64
+// gateways a full 32 MiB of downloads ahead of the readers delayed short
+// responses even when the UDP sockets had drained.
+func connWindowFor(configured uint64, limit int64, osName, arch string, procs int) uint64 {
+	if configured != 0 {
+		return configured
+	}
 	const own = 32 << 20
+	if osName == "linux" && arch == "arm64" && procs <= 4 {
+		return uint64(max(min(limit/4, 12<<20), 256<<10))
+	}
 	if limit/4 >= own {
 		return 0
 	}
@@ -232,9 +235,7 @@ func prepare(doc *conf.Doc, verbose bool) (*prepared, error) {
 	// A process told how much memory to keep within holds less of what its
 	// streams have not sent: see sendBufferFor.
 	cfg.StreamSendBuffer = sendBufferFor(debug.SetMemoryLimit(-1))
-	if cfg.ConnWindow = connWindow; connWindow == 0 {
-		cfg.ConnWindow = connWindowFor(debug.SetMemoryLimit(-1))
-	}
+	cfg.ConnWindow = connWindowFor(connWindow, debug.SetMemoryLimit(-1), runtime.GOOS, runtime.GOARCH, runtime.GOMAXPROCS(0))
 	cfg.Calib.DiscoverMTU = doc.Bool("pmtu", true)
 	if verbose || doc.Bool("verbose", false) {
 		cfg.Logger = log.New(log.Writer(), "yamabiko ", log.LstdFlags|log.Lmsgprefix)
