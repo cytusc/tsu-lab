@@ -89,7 +89,7 @@ for target in "${targets[@]}"; do
 	bins=()
 	for cmd in "${cmds[@]}"; do bins+=("$out/$cmd$ext"); done
 	third_party_licenses "${bins[@]}" > "$out/THIRD-PARTY-LICENSES.txt"
-	if [ "$os" = windows ] && [ "$has_yamabiko" = 1 ]; then
+	if [ "$os" = windows ] && [ "$has_yamabiko" = 1 ] && [ "${TSUI_CORE_ONLY:-0}" != 1 ]; then
 		# The panel starts the yamabiko beside it; the licences of what it is
 		# built from are in data/flutter_assets/NOTICES.Z, which it carries.
 		if [ -z "${PANEL_DIR:-}" ] || [ ! -f "$PANEL_DIR/yamabiko_gui.exe" ]; then
@@ -101,7 +101,7 @@ for target in "${targets[@]}"; do
 		go run ./gui/tool/checkicons "$PANEL_DIR"
 		cp -r "$PANEL_DIR"/. "$out/"
 	fi
-	if [ "$os" = windows ]; then
+	if [ "$os" = windows ] && [ "${TSUI_CORE_ONLY:-0}" != 1 ]; then
 		# As WireGuard LLC built and signed it: its licence lets it go along
 		# with a program that uses it by the calls of its wintun.h alone.
 		dll="${WINTUN_DIR:-}/bin/$arch/wintun.dll"
