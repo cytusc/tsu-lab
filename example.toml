@@ -1,0 +1,10 @@
+# Copy to yamabiko.toml. Use dedicated loopback ports.
+mode = "proxy"
+control = "127.0.0.1:19361"
+socks-listen = "127.0.0.1:19360"
+
+# Replace this synthetic entry or set TSULAB_SUBSCRIPTION in the parent process.
+nodes = ["tsubasa://fixture-only@127.0.0.1:15300#demo"]
+# active = "demo"
+# [subscription]
+# url = "https://example.invalid/subscription"
