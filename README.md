@@ -1,5 +1,7 @@
 # tsu-lab
 
+[下一阶段开发计划](ROADMAP.md) · [隔离验证方法](TESTING.md)
+
 独立 Rust 实验客户端。以 [Yamabiko 312.25-perf.3](https://github.com/cytusc/yamabiko/commit/7af65b621be2a6929be8b29e3c6fcbbc6eaa0320) 为 Git 历史基线，线协议参照 [Tsubasa 312.25-perf.3](https://github.com/cytusc/tsubasa/commit/09bcc544f0adc833abf85c6519a5a369aab88b06)。沿用 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 的非商业条款。第三方组件按各自许可证使用。
 
 这是开发中的客户端，保留现有 Go 服务端。Rust 进程内直接运行协议适配器，无需启动 Go、Xray 或 sing-box 进程。四类订阅适配器来自 MIT 许可的 meow-config / meow-common 0.33.3，虚拟网卡接入使用 tun2proxy 0.8.10。依赖中包括 BoringSSL 等原生库。
