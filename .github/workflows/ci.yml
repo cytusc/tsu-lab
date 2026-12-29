@@ -32,14 +32,17 @@ jobs:
           $launch = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
           & $launch -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
 
-          foreach ($tool in @('ninja', 'nasm')) {
-            if (!(Get-Command $tool -ErrorAction SilentlyContinue)) {
-              choco install $tool --yes --no-progress
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-            Get-Command $tool -ErrorAction Stop | Out-Null
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          Get-Command cmake, cl -ErrorAction Stop | Out-Null
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            $nasmDir = Join-Path $env:RUNNER_TEMP 'nasm'
+            choco install nasm -y --install-arguments "/D=$nasmDir"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:Path = "$nasmDir;$env:Path"
+          }
+          Get-Command cmake, cl, ninja, nasm -ErrorAction Stop | Out-Null
           $env:CMAKE_GENERATOR = 'Ninja'
           $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
           if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) {
