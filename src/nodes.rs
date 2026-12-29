@@ -15,6 +15,7 @@ pub enum Engine {
 }
 pub struct Node {
     pub name: String,
+    pub source_name: String,
     pub server: String,
     pub kind: String,
     engine: Engine,
@@ -60,22 +61,26 @@ fn spec(link: &str) -> Result<Value> {
         let v: Value = serde_json::from_str(&decoded(rest.split('#').next().unwrap_or_default())?)
             .map_err(|_| "invalid VMess")?;
         let f = |k: &str| v[k].as_str().unwrap_or("");
-        if f("net") != "ws"
+        let network = f("net");
+        if !matches!(network, "ws" | "tcp")
             || f("tls") != "tls"
             || !matches!(f("type"), "" | "none")
             || !matches!(f("aid"), "0" | "")
             || v["aid"].as_u64().unwrap_or(0) != 0
         {
-            return Err("requires VMess AEAD WS TLS");
+            return Err("requires VMess AEAD TCP or WS with TLS");
         }
         let port = v["port"]
             .as_u64()
             .or_else(|| f("port").parse().ok())
             .filter(|p| (1..=65535).contains(p))
             .ok_or("bad port")?;
-        let mut cfg = json!({"type":"vmess","name":f("ps"),"server":f("add"),"port":port,"uuid":f("id"),"alterId":0,"cipher":if f("scy").is_empty(){"auto"}else{f("scy")},"network":"ws","tls":true,"servername":f("sni"),"ws-opts":{"path":f("path")}});
-        if !f("host").is_empty() {
-            cfg["ws-opts"]["headers"] = json!({"Host":f("host")})
+        let mut cfg = json!({"type":"vmess","name":f("ps"),"server":f("add"),"port":port,"uuid":f("id"),"alterId":0,"cipher":if f("scy").is_empty(){"auto"}else{f("scy")},"network":network,"tls":true,"servername":f("sni")});
+        if network == "ws" {
+            cfg["ws-opts"] = json!({"path":f("path")});
+            if !f("host").is_empty() {
+                cfg["ws-opts"]["headers"] = json!({"Host":f("host")});
+            }
         }
         if !f("alpn").is_empty() {
             cfg["alpn"] = json!(f("alpn").split(',').collect::<Vec<_>>())
@@ -100,7 +105,10 @@ fn spec(link: &str) -> Result<Value> {
     }
     if scheme != "ss"
         && u.password().is_some()
-        && !matches!(scheme, "tsubasa" | "hy2" | "hysteria2")
+        && !matches!(
+            scheme,
+            "tsubasa" | "hy2" | "hysteria2" | "trojan" | "anytls"
+        )
     {
         return Err("unexpected password");
     }
@@ -115,25 +123,58 @@ fn spec(link: &str) -> Result<Value> {
     let mut v = json!({"name":unquote(u.fragment().unwrap_or(""))?,"type":scheme,"server":host,"port":port});
     match scheme {
         "vless" => {
-            if !matches!(get("packetEncoding"), "" | "xudp") || !matches!(get("alpn"), "" | "h2") {
-                return Err("unsupported VLESS options");
-            }
-            if get("type") != "grpc"
+            let network = get("type");
+            if !matches!(get("packetEncoding"), "" | "xudp")
                 || get("security") != "tls"
-                || !matches!(get("mode"), "" | "gun")
                 || !matches!(get("encryption"), "" | "none")
                 || !get("flow").is_empty()
             {
-                return Err("requires VLESS gRPC gun TLS");
+                return Err("unsupported VLESS options");
             }
             v["uuid"] = json!(id);
             v["tls"] = json!(true);
             v["servername"] = json!(get("sni"));
-            v["network"] = json!("grpc");
-            v["grpc-opts"] = json!({"grpc-service-name":get("serviceName")});
-            v["alpn"] = json!(["h2"]);
+            v["network"] = json!(network);
+            match network {
+                "grpc" if matches!(get("mode"), "" | "gun") && matches!(get("alpn"), "" | "h2") => {
+                    v["grpc-opts"] = json!({"grpc-service-name":get("serviceName")});
+                    v["alpn"] = json!(["h2"]);
+                }
+                "ws" => {
+                    let mut ws = serde_json::Map::new();
+                    ws.insert("path".into(), json!(get("path")));
+                    if !get("host").is_empty() {
+                        ws.insert("headers".into(), json!({"Host":get("host")}));
+                    }
+                    normalize_mihomo_ws(&mut ws)?;
+                    v["ws-opts"] = Value::Object(ws);
+                    if !get("alpn").is_empty() {
+                        v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
+                    }
+                }
+                _ => return Err("requires VLESS gRPC gun or WS with TLS"),
+            }
             if !get("fp").is_empty() {
                 v["client-fingerprint"] = json!(get("fp"))
+            }
+        }
+        "trojan" | "anytls" => {
+            if !matches!(get("type"), "" | "tcp")
+                || !matches!(get("security"), "" | "tls")
+                || q.keys()
+                    .any(|key| !matches!(key.as_ref(), "type" | "security" | "sni" | "alpn"))
+            {
+                return Err("requires TLS over TCP with supported options");
+            }
+            v["password"] = json!(id);
+            if !get("sni").is_empty() {
+                v["sni"] = json!(get("sni"));
+            }
+            if !get("alpn").is_empty() {
+                if scheme == "trojan" {
+                    return Err("explicit Trojan ALPN unsupported");
+                }
+                v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
             }
         }
         "ss" => {
@@ -172,19 +213,135 @@ fn spec(link: &str) -> Result<Value> {
     Ok(v)
 }
 pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
-    if uris.is_empty() || uris.len() > 512 {
+    parse_specs(uris.iter().map(|line| spec(line)))
+}
+
+pub fn parse_subscription(body: &str, allow_insecure_node_tls: bool) -> Result<Vec<Arc<Node>>> {
+    let body = body.trim_start_matches('\u{feff}').trim();
+    if let Ok(uris) = links(body)
+        && uris[0].split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty() && scheme.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+    {
+        return parse(&uris);
+    }
+
+    let proxies = meow_config::parse_raw_yaml(body)
+        .map_err(|_| "invalid subscription YAML")?
+        .proxies
+        .ok_or("subscription YAML has no proxies")?;
+    parse_specs(proxies.into_iter().map(|mut proxy| {
+        match proxy.get("type").and_then(Value::as_str) {
+            Some("ss" | "vless" | "vmess" | "hysteria2" | "trojan" | "anytls") => {}
+            _ => return Err("unsupported subscription proxy type"),
+        }
+        if !allow_insecure_node_tls {
+            proxy.remove("skip-cert-verify");
+        }
+        if let Some(ws) = proxy.get_mut("ws-opts").and_then(Value::as_object_mut) {
+            normalize_mihomo_ws(ws)?;
+        }
+        Ok(Value::Object(proxy.into_iter().collect()))
+    }))
+}
+
+fn normalize_mihomo_ws(ws: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let Some(path) = ws.get("path").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if path.chars().any(char::is_control) {
+        return Err("invalid WebSocket path");
+    }
+    let target = path.split_once('#').map_or(path, |(target, _)| target);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let decoded: Vec<u8> = percent_decode_str(path).collect();
+    // Mihomo decodes the URL path, adds a leading slash, and escapes the result.
+    const PATH_ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b'/')
+        .remove(b'$')
+        .remove(b'&')
+        .remove(b'+')
+        .remove(b',')
+        .remove(b':')
+        .remove(b';')
+        .remove(b'=')
+        .remove(b'@');
+    let prefix = if decoded.starts_with(b"/") { "" } else { "/" };
+    let mut target = format!(
+        "{prefix}{}",
+        percent_encoding::percent_encode(&decoded, PATH_ESCAPE)
+    );
+    let early_data = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "ed")
+        .and_then(|(_, value)| value.parse::<i64>().ok());
+    let query = if early_data.is_some() {
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(
+                url::form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "ed"),
+            )
+            .finish()
+    } else {
+        query.to_owned()
+    };
+    if !query.is_empty() {
+        target.push('?');
+        target.push_str(&query);
+    }
+    if let Some(early_data) = early_data {
+        ws.insert("max-early-data".into(), json!(early_data.max(0)));
+        ws.insert(
+            "early-data-header-name".into(),
+            json!("Sec-WebSocket-Protocol"),
+        );
+    }
+    ws.insert("path".into(), json!(target));
+    Ok(())
+}
+
+fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Vec<Arc<Node>>> {
+    if specs.len() == 0 || specs.len() > 512 {
         return Err("invalid node count");
     }
     let mut nodes = Vec::new();
-    for (i, line) in uris.iter().enumerate() {
-        let mut v = spec(line)?;
+    for (i, spec) in specs.enumerate() {
+        let mut v = spec?;
         let field = |k: &str| v[k].as_str().unwrap_or("").to_owned();
         let kind = field("type");
         let host = field("server");
-        let mut name = field("name");
-        if host.is_empty() || name.chars().any(char::is_control) {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host);
+        let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+        let password = field("password");
+        let source_name = field("name");
+        let mut name = source_name.clone();
+        if host.is_empty()
+            || name.chars().any(char::is_control)
+            || host.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '[' | ']' | '/' | '\\' | '@' | '?' | '#')
+            })
+            || (host.contains(':') && !ipv6)
+            || (v["server"].as_str().is_some_and(|s| s.starts_with('[')) && !ipv6)
+        {
             return Err("invalid name or host");
         }
+        let port = match &v["port"] {
+            Value::String(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<u16>().ok()
+            }
+            value => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+        }
+        .filter(|n| *n != 0)
+        .ok_or("bad port")?;
+        v["server"] = json!(host);
+        v["port"] = json!(port);
         if name.is_empty() {
             name = format!("{kind}-{}", i + 1)
         }
@@ -194,18 +351,20 @@ pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
         if nodes.iter().any(|n| n.name == name) {
             return Err("duplicate name");
         }
-        let server = format!(
-            "{}:{}",
-            if host.contains(':') {
-                format!("[{host}]")
-            } else {
-                host
-            },
-            v["port"]
-        );
-        let engine = if kind == "tsubasa" {
-            Engine::Tsu(crate::tsu::Client::new(server.clone(), field("password")))
+        let server = if ipv6 {
+            format!("[{host}]:{port}")
         } else {
+            format!("{host}:{port}")
+        };
+        let engine = if kind == "tsubasa" {
+            Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
+        } else {
+            if kind == "trojan"
+                && !v["alpn"].is_null()
+                && !v["alpn"].as_array().is_some_and(Vec::is_empty)
+            {
+                return Err("explicit Trojan ALPN unsupported");
+            }
             v["name"] = json!(name);
             let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
             Engine::Native(
@@ -214,13 +373,17 @@ pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
                         "ss" => "SS rejected",
                         "vless" => "VLESS rejected",
                         "vmess" => "VMess rejected",
-                        _ => "HY2 rejected",
+                        "hysteria2" => "HY2 rejected",
+                        "trojan" => "Trojan rejected",
+                        "anytls" => "AnyTLS rejected",
+                        _ => "proxy rejected",
                     }
                 })?,
             )
         };
         nodes.push(Arc::new(Node {
             name,
+            source_name,
             kind,
             server,
             engine,
@@ -230,22 +393,23 @@ pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
 }
 impl Node {
     pub async fn dial(&self, host: &str, port: u16) -> Result<Stream> {
-        let mut m = Metadata {
-            dst_port: port,
-            ..Default::default()
-        };
-        if let Ok(ip) = host.parse() {
-            m.dst_ip = Some(ip)
-        } else {
-            m.host = host.into()
-        }
         tokio::time::timeout(Duration::from_secs(18), async {
             match &self.engine {
-                Engine::Native(p) => p
-                    .dial_tcp(&m)
-                    .await
-                    .map(|s| Box::new(s) as Stream)
-                    .map_err(|_| "dial failed"),
+                Engine::Native(p) => {
+                    let mut m = Metadata {
+                        dst_port: port,
+                        ..Default::default()
+                    };
+                    if let Ok(ip) = host.parse() {
+                        m.dst_ip = Some(ip)
+                    } else {
+                        m.host = host.into()
+                    }
+                    p.dial_tcp(&m)
+                        .await
+                        .map(|s| Box::new(s) as Stream)
+                        .map_err(|_| "dial failed")
+                }
                 Engine::Tsu(c) => c.dial(host, port).await,
             }
         })

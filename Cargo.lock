@@ -2131,6 +2131,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-anytls"
+version = "0.33.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6743bea44a40e139b0b2b037a09c034f97d33a6e3cd8e54f73815215b12953fe"
+dependencies = [
+ "bytes",
+ "libc",
+ "md-5 0.10.6",
+ "meow-common",
+ "rand 0.9.5",
+ "serde",
+ "sha2 0.10.9",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "meow-common"
 version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2241,6 +2261,7 @@ dependencies = [
  "http",
  "libc",
  "md-5 0.10.6",
+ "meow-anytls",
  "meow-common",
  "meow-dns",
  "meow-transport",
@@ -3608,6 +3629,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -3764,7 +3786,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsu-lab"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",

@@ -1,0 +1,53 @@
+name: Windows candidate checks
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          rustup component add rustfmt
+      - name: Prepare native tools and test
+        shell: pwsh
+        run: |
+          $installer = 'Microsoft Visual Studio\Installer'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "$installer\vswhere.exe"
+          $component = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+          $vsArgs = @('-latest', '-products', '*', '-requires', $component,
+                      '-property', 'installationPath')
+          $vs = & $vswhere @vsArgs
+          if (!$vs) { throw 'Visual Studio x64 C++ tools are missing' }
+          $launch = Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1'
+          & $launch -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+
+          foreach ($tool in @('ninja', 'nasm')) {
+            if (!(Get-Command $tool -ErrorAction SilentlyContinue)) {
+              choco install $tool --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            Get-Command $tool -ErrorAction Stop | Out-Null
+          }
+          Get-Command cmake, cl -ErrorAction Stop | Out-Null
+          $env:CMAKE_GENERATOR = 'Ninja'
+          $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) {
+            throw 'libclang.dll is missing'
+          }
+
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked

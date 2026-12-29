@@ -17,13 +17,17 @@ use toml_edit::DocumentMut;
 type Result<T> = std::result::Result<T, &'static str>;
 type App = Arc<Kernel>;
 struct Kernel {
-    connections: std::sync::Mutex<std::collections::HashMap<SocketAddr, serde_json::Value>>,
+    connections:
+        std::sync::Mutex<std::collections::HashMap<SocketAddr, (Arc<Node>, serde_json::Value)>>,
+    total_connections: AtomicU64,
+    refreshing: tokio::sync::Mutex<()>,
     state: RwLock<State>,
     up: AtomicU64,
     down: AtomicU64,
     listen: SocketAddr,
     control: SocketAddr,
     tun: bool,
+    allow_insecure_node_tls: bool,
     stop: tun2proxy::CancellationToken,
 }
 struct State {
@@ -31,13 +35,14 @@ struct State {
     active: String,
     subscription: String,
     updated: String,
+    refresh_result: Option<&'static str>,
 }
 impl State {
     fn current(&self) -> Option<Arc<Node>> {
         self.nodes.iter().find(|n| n.name == self.active).cloned()
     }
 }
-async fn fetch(address: &str) -> Result<Vec<Arc<Node>>> {
+fn subscription_url(address: &str) -> Result<url::Url> {
     let url = url::Url::parse(address).map_err(|_| "invalid subscription URL")?;
     if url.scheme() != "https"
         && !(url.scheme() == "http"
@@ -45,6 +50,11 @@ async fn fetch(address: &str) -> Result<Vec<Arc<Node>>> {
     {
         return Err("subscription requires HTTPS or loopback");
     }
+    Ok(url)
+}
+
+async fn fetch(address: &str, allow_insecure_node_tls: bool) -> Result<Vec<Arc<Node>>> {
+    let url = subscription_url(address)?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -53,7 +63,7 @@ async fn fetch(address: &str) -> Result<Vec<Arc<Node>>> {
         .map_err(|_| "HTTP initialization failed")?;
     let mut res = client
         .get(url)
-        .header("User-Agent", "tsu-lab/0.1")
+        .header("User-Agent", concat!("tsu-lab/", env!("CARGO_PKG_VERSION")))
         .send()
         .await
         .map_err(|_| "subscription fetch failed")?;
@@ -67,9 +77,10 @@ async fn fetch(address: &str) -> Result<Vec<Arc<Node>>> {
         }
         data.extend_from_slice(&part)
     }
-    nodes::parse(&nodes::links(
+    nodes::parse_subscription(
         std::str::from_utf8(&data).map_err(|_| "invalid subscription")?,
-    )?)
+        allow_insecure_node_tls,
+    )
 }
 async fn launch() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -81,19 +92,35 @@ async fn launch() -> Result<()> {
                 println!("tsu-lab {} (Rust)", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            Some("-h" | "--help") => {
+                println!(
+                    "Usage: tsu-lab [--config FILE] [--check]\n       tsu-lab --version\n\n-h, --help             Show this help\n-config, --config FILE  Configuration path relative to the working directory\n                        (default: yamabiko.toml)\n-version, --version    Show the client version\n--check                Check local configuration offline; subscription nodes\n                        and their active name are checked at startup"
+                );
+                return Ok(());
+            }
             Some("-config" | "--config") => path = args.next().ok_or("missing path")?.into(),
             Some("--check") => check = true,
-            _ => return Err("usage: tsu-lab -config FILE [--check] | -version"),
+            _ => return Err("invalid argument; see --help"),
         }
     }
-    let text = std::fs::read_to_string(&path).map_err(|_| "cannot read config")?;
+    let text = std::fs::read_to_string(&path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => "configuration file not found; see --config FILE",
+        std::io::ErrorKind::PermissionDenied => "permission denied reading configuration file",
+        _ => "cannot read configuration file as UTF-8",
+    })?;
     let doc = text
         .trim_start_matches('\u{feff}')
         .parse::<DocumentMut>()
         .map_err(|_| "bad TOML")?;
-    let get = |k: &str| doc.get(k).and_then(|v| v.as_str()).unwrap_or("");
-    let endpoint = |k: &str, default: &str| -> Result<SocketAddr> {
-        let addr: SocketAddr = if get(k).is_empty() { default } else { get(k) }
+    let get = |k: &'static str| -> Result<&str> {
+        doc.get(k)
+            .map(|v| v.as_str().ok_or(k))
+            .transpose()
+            .map(|v| v.unwrap_or(""))
+    };
+    let endpoint = |k: &'static str, default: &str| -> Result<SocketAddr> {
+        let value = get(k)?;
+        let addr: SocketAddr = if value.is_empty() { default } else { value }
             .parse()
             .map_err(|_| "bad endpoint")?;
         if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -103,16 +130,57 @@ async fn launch() -> Result<()> {
     };
     let control = endpoint("control", "127.0.0.1:19361")?;
     let listen = endpoint("socks-listen", "127.0.0.1:19360")?;
-    let tun = get("mode") == "adapter";
-    let subscription = std::env::var("TSULAB_SUBSCRIPTION").unwrap_or_else(|_| {
-        doc.get("subscription")
-            .and_then(|s| s.get("url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned()
-    });
+    if control == listen {
+        return Err("control and socks-listen must use different endpoints");
+    }
+    let tun = match get("mode")? {
+        "" | "proxy" => false,
+        "adapter" => true,
+        _ => return Err("invalid mode"),
+    };
+    let active = get("active")?;
+    let tun_name = get("tun")?;
+    let mtu = if tun {
+        doc.get("tun-mtu")
+            .map(|v| {
+                v.as_integer()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n >= 1280)
+                    .ok_or("invalid TUN MTU")
+            })
+            .transpose()?
+            .unwrap_or(1380)
+    } else {
+        1380
+    };
+    let subscription_table = doc
+        .get("subscription")
+        .map(|s| s.as_table_like().ok_or("subscription must be a table"))
+        .transpose()?;
+    let configured_url = subscription_table
+        .and_then(|s| s.get("url"))
+        .map(|v| v.as_str().ok_or("subscription URL must be a string"))
+        .transpose()?
+        .unwrap_or("");
+    let subscription =
+        std::env::var("TSULAB_SUBSCRIPTION").unwrap_or_else(|_| configured_url.to_owned());
+    let allow_insecure_node_tls = subscription_table
+        .and_then(|s| s.get("allow-insecure-node-tls"))
+        .map(|v| {
+            v.as_bool()
+                .ok_or("allow-insecure-node-tls must be a boolean")
+        })
+        .transpose()?
+        .unwrap_or(false);
     let nodes = if !subscription.is_empty() {
-        fetch(&subscription).await?
+        if check {
+            subscription_url(&subscription)?;
+            println!(
+                "tsu-lab configuration checked offline. Subscription nodes and active name are checked at startup."
+            );
+            return Ok(());
+        }
+        fetch(&subscription, allow_insecure_node_tls).await?
     } else {
         let entries = doc
             .get("nodes")
@@ -123,19 +191,28 @@ async fn launch() -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         nodes::parse(&entries)?
     };
-    let active = if get("active").is_empty() {
+    let active = if active.is_empty() {
         nodes[0].name.clone()
     } else {
-        get("active").to_owned()
+        active.to_owned()
     };
     let state = State {
         nodes,
         active,
         subscription,
         updated: String::new(),
+        refresh_result: None,
     };
     if state.current().is_none() {
         return Err("unknown active node");
+    }
+    if tun
+        && state
+            .nodes
+            .iter()
+            .any(|node| node.server.parse::<SocketAddr>().is_err())
+    {
+        return Err("adapter mode needs IP-literal node endpoints to prevent routing loops");
     }
     let mut counts = std::collections::BTreeMap::new();
     for n in &state.nodes {
@@ -154,10 +231,13 @@ async fn launch() -> Result<()> {
     let stop = tun2proxy::CancellationToken::new();
     let app = Arc::new(Kernel {
         connections: Default::default(),
+        total_connections: 0.into(),
+        refreshing: Default::default(),
         state: RwLock::new(state),
         listen,
         control,
         tun,
+        allow_insecure_node_tls,
         stop: stop.clone(),
         up: 0.into(),
         down: 0.into(),
@@ -172,8 +252,8 @@ async fn launch() -> Result<()> {
                     .map_err(|_| "bad proxy")?,
             )
             .dns(tun2proxy::ArgDns::Virtual);
-        if !get("tun").is_empty() {
-            options.tun(get("tun").to_owned());
+        if !tun_name.is_empty() {
+            options.tun(tun_name.to_owned());
         }
         for n in &app.state.read().await.nodes {
             let addr: SocketAddr = n.server.parse().map_err(
@@ -185,14 +265,6 @@ async fn launch() -> Result<()> {
                     .map_err(|_| "invalid bypass")?,
             );
         }
-        let mtu = u16::try_from(
-            doc.get("tun-mtu")
-                .and_then(|v| v.as_integer())
-                .unwrap_or(1380),
-        )
-        .ok()
-        .filter(|n| *n >= 1280)
-        .ok_or("invalid TUN MTU")?;
         Some(tokio::spawn(tun2proxy::general_run_async(
             options,
             mtu,
@@ -204,11 +276,20 @@ async fn launch() -> Result<()> {
     };
     println!("control {control}, SOCKS5/CONNECT {listen}");
     let result = tokio::select! {
-     _=tokio::signal::ctrl_c()=>Ok(()),
-     _=stop.cancelled()=>Ok(()),
-     _=inbound::run(listener,app.clone())=>Err("inbound stopped"),
-     _=control::run(api,app.clone())=>Err("control stopped"),
-     _=async{if let Some(t)=adapter.as_mut(){let _=t.await;}else{std::future::pending::<()>().await}}=>return Err("adapter stopped"),
+        signal = tokio::signal::ctrl_c() => signal.map_err(|_| "cannot listen for Ctrl+C"),
+        _ = stop.cancelled() => Ok(()),
+        _ = inbound::run(listener, app.clone()) => Err("inbound stopped"),
+        _ = control::run(api, app.clone()) => Err("control stopped"),
+        _ = async {
+            if let Some(task) = adapter.as_mut() {
+                let _ = task.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            adapter = None;
+            Err("adapter stopped")
+        },
     };
     stop.cancel();
     if let Some(t) = adapter {

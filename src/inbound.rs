@@ -6,27 +6,50 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
 };
 fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
-async fn request(c: &mut TcpStream) -> io::Result<(String, u16, bool)> {
+fn valid_target(host: &str, port: u16) -> bool {
+    port != 0
+        && !host.is_empty()
+        && host.len() <= 253
+        && !host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '[' | ']' | '/' | '\\' | '@' | '?' | '#')
+        })
+        && (!host.contains(':') || host.parse::<Ipv6Addr>().is_ok())
+}
+
+fn socks_reply(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+async fn request(
+    c: &mut (impl AsyncBufReadExt + Unpin),
+    reply: &mut (impl AsyncWriteExt + Unpin),
+) -> io::Result<(String, u16, bool)> {
     let first = c.read_u8().await?;
     if first == 5 {
-        let mut methods = vec![0; c.read_u8().await? as usize];
-        c.read_exact(&mut methods).await?;
+        let count = c.read_u8().await? as usize;
+        let mut methods = [0; u8::MAX as usize];
+        let methods = &mut methods[..count];
+        c.read_exact(methods).await?;
         if !methods.contains(&0) {
-            c.write_all(&[5, 255]).await?;
+            reply.write_all(&[5, 255]).await?;
             return Err(invalid());
         }
-        c.write_all(&[5, 0]).await?;
+        reply.write_all(&[5, 0]).await?;
         let mut h = [0; 4];
         c.read_exact(&mut h).await?;
-        if h[..3] != [5, 1, 0] {
-            c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        if h[0] != 5 || h[2] != 0 || h[1] != 1 {
+            reply
+                .write_all(&socks_reply(if h[0] == 5 && h[2] == 0 { 7 } else { 1 }))
+                .await?;
             return Err(invalid());
         }
         let host = match h[3] {
@@ -35,21 +58,29 @@ async fn request(c: &mut TcpStream) -> io::Result<(String, u16, bool)> {
             3 => {
                 let mut b = vec![0; c.read_u8().await? as usize];
                 c.read_exact(&mut b).await?;
-                String::from_utf8(b).map_err(|_| invalid())?
+                String::from_utf8(b).unwrap_or_default()
             }
-            _ => return Err(invalid()),
+            _ => {
+                reply.write_all(&socks_reply(8)).await?;
+                return Err(invalid());
+            }
         };
-        return Ok((host, c.read_u16().await?, false));
+        let port = c.read_u16().await?;
+        if !valid_target(&host, port) {
+            reply.write_all(&socks_reply(1)).await?;
+            return Err(invalid());
+        }
+        return Ok((host, port, false));
     }
     if first != b'C' {
         return Err(invalid());
     }
     let mut b = vec![first];
+    let mut header = c.take(16384 - 1);
     while !b.ends_with(b"\r\n\r\n") {
-        if b.len() >= 16384 {
+        if header.read_until(b'\n', &mut b).await? == 0 {
             return Err(invalid());
         }
-        b.push(c.read_u8().await?);
     }
     let line = std::str::from_utf8(&b)
         .map_err(|_| invalid())?
@@ -64,37 +95,45 @@ async fn request(c: &mut TcpStream) -> io::Result<(String, u16, bool)> {
         .next()
         .and_then(|s| s.rsplit_once(':'))
         .ok_or_else(invalid)?;
-    Ok((
-        host.trim_matches(['[', ']']).to_owned(),
-        port.parse().map_err(|_| invalid())?,
-        true,
-    ))
-}
-async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
-    let (host, port, http) =
-        tokio::time::timeout(Duration::from_secs(8), request(&mut c)).await??;
-    if host.is_empty()
-        || host.len() > 253
-        || port == 0
-        || host.chars().any(|v| v.is_control() || v.is_whitespace())
+    let port = port.parse().map_err(|_| invalid())?;
+    let host = if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        ip
+    } else {
+        if host.contains(':') {
+            return Err(invalid());
+        }
+        host
+    };
+    if !valid_target(host, port)
+        || !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        || parts.next().is_some()
     {
         return Err(invalid());
     }
+    Ok((host.to_owned(), port, true))
+}
+async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
+    let local = c.peer_addr()?;
+    let (read, mut write) = c.split();
+    let mut read = BufReader::with_capacity(1024, read);
+    let (host, port, http) =
+        tokio::time::timeout(Duration::from_secs(8), request(&mut read, &mut write)).await??;
     let node = app.state.read().await.current();
-    let opened = match &node {
-        Some(node) => node.dial(&host, port).await,
+    let opened = match node {
+        Some(node) => node.dial(&host, port).await.map(|stream| (stream, node)),
         None => Err("no node"),
     };
-    let mut remote: Stream = match opened {
-        Ok(s) => s,
-        Err(_) => {
+    let (mut remote, node): (Stream, _) = match opened {
+        Ok(pair) => pair,
+        Err(reason) => {
             let reply: &[u8] = if http {
                 b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
             } else {
                 &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
             };
-            c.write_all(reply).await?;
-            return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            write.write_all(reply).await?;
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
         }
     };
     let reply: &[u8] = if http {
@@ -102,9 +141,18 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     } else {
         &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     };
-    c.write_all(reply).await?;
-    let local = c.peer_addr()?;
-    app.connections.lock().unwrap().insert(local,serde_json::json!({"proto":"tcp","local":local,"remote":format!("{host}:{port}"),"app":"","pid":null,"exit":node.map(|n|n.name.clone())}));
+    write.write_all(reply).await?;
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"app":"","pid":null,"exit":node.name});
+    {
+        let mut connections = app.connections.lock().unwrap();
+        connections.insert(local, (node, entry));
+        app.total_connections.fetch_add(1, Ordering::Relaxed);
+    }
     struct Entry(App, std::net::SocketAddr);
     impl Drop for Entry {
         fn drop(&mut self) {
@@ -112,7 +160,6 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         }
     }
     let _entry = Entry(app.clone(), local);
-    let (mut a, mut b) = c.split();
     let (mut x, mut y) = tokio::io::split(&mut remote);
     async fn pump(
         mut r: impl AsyncReadExt + Unpin,
@@ -125,13 +172,20 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
             if size == 0 {
                 return w.shutdown().await;
             }
-            w.write_all(&buf[..size]).await?;
-            n.fetch_add(size as u64, Ordering::Relaxed);
+            let mut remaining = &buf[..size];
+            while !remaining.is_empty() {
+                let written = w.write(remaining).await?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                n.fetch_add(written as u64, Ordering::Relaxed);
+                remaining = &remaining[written..];
+            }
         }
     }
     tokio::try_join!(
-        pump(&mut a, &mut y, &app.up),
-        pump(&mut x, &mut b, &app.down)
+        pump(&mut read, &mut y, &app.up),
+        pump(&mut x, &mut write, &app.down)
     )?;
     Ok(())
 }
@@ -143,7 +197,67 @@ pub async fn run(listener: TcpListener, app: App) -> io::Result<()> {
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = serve(c, app).await;
+            if let Err(error) = serve(c, app).await {
+                match error.kind() {
+                    io::ErrorKind::ConnectionRefused => {
+                        eprintln!("proxy connection failed: {error}")
+                    }
+                    io::ErrorKind::TimedOut => eprintln!("proxy connection timed out"),
+                    _ => {}
+                }
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_invalid_targets_and_reports_socks_errors() {
+        for authority in ["[::1:443", "::1]:443", "[example.org]:443", "example.org:0"] {
+            let bytes = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
+            assert!(
+                request(&mut bytes.as_bytes(), &mut tokio::io::sink())
+                    .await
+                    .is_err()
+            );
+        }
+        let mut bytes = &b"CONNECT [::1]:443 HTTP/1.1\r\n\r\n"[..];
+        assert_eq!(
+            request(&mut bytes, &mut tokio::io::sink()).await.unwrap(),
+            ("::1".into(), 443, true)
+        );
+        for (cmd, atyp, code) in [(3, 1, 7), (1, 99, 8)] {
+            let bytes = [5, 1, 0, 5, cmd, 0, atyp];
+            let mut reply = Vec::new();
+            assert!(request(&mut &bytes[..], &mut reply).await.is_err());
+            assert_eq!(&reply[..2], &[5, 0]);
+            assert_eq!(&reply[2..], &socks_reply(code));
+        }
+        let mut reply = Vec::new();
+        assert!(request(&mut &b"\x05\x00"[..], &mut reply).await.is_err());
+        assert_eq!(reply, [5, 255]);
+    }
+
+    #[tokio::test]
+    async fn connect_preserves_buffered_payload_and_header_limit() {
+        let start = "CONNECT example.org:443 HTTP/1.1\r\nX-Padding: ";
+        let end = "\r\n\r\n";
+        for len in [16384, 16385] {
+            let padding = "x".repeat(len - start.len() - end.len());
+            let bytes = format!("{start}{padding}{end}payload");
+            let mut read = BufReader::with_capacity(1024, bytes.as_bytes());
+            let result = request(&mut read, &mut tokio::io::sink()).await;
+            if len == 16384 {
+                assert_eq!(result.unwrap(), ("example.org".into(), 443, true));
+                let mut payload = Vec::new();
+                read.read_to_end(&mut payload).await.unwrap();
+                assert_eq!(payload, b"payload");
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            }
+        }
     }
 }

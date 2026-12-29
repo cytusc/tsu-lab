@@ -3,8 +3,11 @@ mode = "proxy"
 control = "127.0.0.1:19361"
 socks-listen = "127.0.0.1:19360"
 
-# Replace this synthetic entry or set TSULAB_SUBSCRIPTION in the parent process.
+# The synthetic entry passes --check. Replace it before using the proxy.
 nodes = ["tsubasa://fixture-only@127.0.0.1:15300#demo"]
 # active = "demo"
+
+ # A configured subscription replaces nodes. TSULAB_SUBSCRIPTION overrides url.
 # [subscription]
 # url = "https://example.invalid/subscription"
+# allow-insecure-node-tls = false

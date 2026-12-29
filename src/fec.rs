@@ -3,6 +3,8 @@
 use crate::tsu::{invalid, put, take, uv};
 use std::{collections::BTreeMap, io};
 
+const MAX_PACKETS: usize = 256;
+
 fn mul(mut x: u8, mut y: u8) -> u8 {
     let mut out = 0;
     while y != 0 {
@@ -22,10 +24,9 @@ fn add(dst: &mut [u8], src: &[u8], scale: u8) {
         *a ^= mul(*b, scale);
     }
 }
-fn coefficients(seed: u32, count: usize) -> Vec<u8> {
+fn coefficients(seed: u32, row: &mut [u8]) {
     const STEP: u64 = 0x9e3779b97f4a7c15;
     let mut state = u64::from(seed).wrapping_mul(STEP);
-    let mut row = vec![0; count];
     for chunk in row.chunks_mut(8) {
         state = state.wrapping_add(STEP);
         let mut z = state;
@@ -35,7 +36,6 @@ fn coefficients(seed: u32, count: usize) -> Vec<u8> {
             *slot = b.max(1);
         }
     }
-    row
 }
 
 #[derive(Default)]
@@ -47,25 +47,33 @@ struct Stripe {
 }
 impl Stripe {
     fn recover(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        if self.repairs.is_empty() {
+            return Ok(vec![]);
+        }
         let width = if self.whole { 1 } else { 2 };
-        let missing: Vec<_> = (0..self.count)
-            .filter(|i| !self.data.contains_key(i))
-            .collect();
-        let n = missing.len() * width;
+        let mut indices = [0; MAX_PACKETS];
+        let mut missing_count = 0;
+        for i in (0..self.count).filter(|i| !self.data.contains_key(i)) {
+            indices[missing_count] = i;
+            missing_count += 1;
+        }
+        let missing = &indices[..missing_count];
+        let n = missing_count * width;
         if n == 0 || self.repairs.len() < n {
             return Ok(vec![]);
         }
-        if n > 32 {
-            return Err(invalid());
-        }
+        let mut coeff = [0; 2 * MAX_PACKETS];
+        let coeff = &mut coeff[..self.count * width];
         let mut basis: Vec<Option<Vec<u8>>> = vec![None; n];
+        let mut row = Vec::new();
         for (seed, bytes) in &self.repairs {
-            let coeff = coefficients(*seed, self.count * width);
-            let mut row = Vec::with_capacity(n + bytes.len());
-            for i in &missing {
+            coefficients(*seed, coeff);
+            row.clear();
+            row.reserve_exact(n + bytes.len());
+            for i in missing {
                 row.extend_from_slice(&coeff[i * width..(i + 1) * width]);
             }
-            row.extend(bytes);
+            row.extend_from_slice(bytes);
             for (&i, packet) in &self.data {
                 let step = packet.len().div_ceil(width);
                 for (j, part) in packet.chunks(step).enumerate() {
@@ -96,7 +104,7 @@ impl Stripe {
                 let scale = pivot[i];
                 add(pivot, &row, scale);
             }
-            basis[i] = Some(row);
+            basis[i] = Some(std::mem::take(&mut row));
             if basis.iter().all(Option::is_some) {
                 break;
             }
@@ -121,10 +129,16 @@ impl Stripe {
 pub(crate) struct Stripes(BTreeMap<u64, Stripe>);
 impl Stripes {
     pub fn advance(&mut self, base: u64) {
-        self.0.retain(|k, _| *k >= base)
+        while self
+            .0
+            .first_key_value()
+            .is_some_and(|(&first, _)| first < base)
+        {
+            self.0.pop_first();
+        }
     }
     pub fn member(&mut self, first: u64, index: u64, data: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-        if first == 0 || index >= 256 || self.0.len() > 512 || data.is_empty() {
+        if first == 0 || index >= MAX_PACKETS as u64 || self.0.len() > 512 || data.is_empty() {
             return Err(invalid());
         }
         let stripe = self.0.entry(first).or_default();
@@ -154,7 +168,7 @@ impl Stripes {
             || first > seq
             || span > 8192
             || k == 0
-            || k > 256
+            || k > MAX_PACKETS as u64
             || k > span + 1
             || len < 2
             || self.0.len() > 512
@@ -173,8 +187,9 @@ impl Stripes {
         }
         stripe.count = k as usize;
         stripe.whole = whole;
-        if stripe.repairs.len() >= 40 {
-            return Err(invalid());
+        // Match the reference receiver's per-stripe limit for surplus symbols.
+        if stripe.repairs.len() >= 2 * stripe.count + 8 {
+            return Ok(vec![]);
         }
         if !stripe.repairs.iter().any(|r| r.0 == seed) {
             stripe.repairs.push((seed, payload.to_vec()));
@@ -182,36 +197,43 @@ impl Stripes {
         stripe.recover()
     }
     pub fn report(&self, out: &mut Vec<u8>, largest: u64, next: u64) {
-        let mut named = self
-            .0
-            .iter()
-            .filter(|(first, _)| **first <= largest)
-            .take(33)
-            .peekable();
+        let mut named = self.0.range(..=largest).take(33).peekable();
         let mut last = None;
-        let mut fields = vec![];
+        // Up to 32 entries and one continuation bit fit in a single varint byte.
+        let count_pos = out.len();
+        out.push(0);
         let mut count = 0;
         for (&first, stripe) in named.by_ref().take(32) {
             if first < next && stripe.data.len() as u64 + first <= next && stripe.count == 0 {
                 continue;
             }
-            put(
-                &mut fields,
-                last.map_or(largest - first, |prev| first - prev),
-            );
+            put(out, last.map_or(largest - first, |prev| first - prev));
             last = Some(first);
-            put(&mut fields, stripe.data.len() as u64 + 1);
-            put(&mut fields, stripe.repairs.len() as u64);
+            put(out, stripe.data.len() as u64 + 1);
+            put(out, stripe.repairs.len() as u64);
             count += 1;
         }
-        put(out, 2 * count + u64::from(named.peek().is_some()));
-        out.extend(fields);
+        out[count_pos] = 2 * count + u8::from(named.peek().is_some());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_counts_only_written_entries_and_keeps_continuation_bit() {
+        let stripes = Stripes((1..=34).map(|first| (first, Stripe::default())).collect());
+        let mut report = vec![13];
+        stripes.report(&mut report, 33, 2);
+        assert_eq!(&report[..5], &[13, 63, 31, 1, 0]);
+        assert_eq!(&report[5..], &[1, 1, 0].repeat(30));
+
+        report.clear();
+        stripes.report(&mut report, 2, 2);
+        assert_eq!(report, [2, 0, 1, 0]);
+    }
+
     // Go fec.NewBlock on "abc", "defghi", "jk" and the same packets split in halves.
     #[test]
     fn go_vectors() {
@@ -235,16 +257,48 @@ mod tests {
         ] {
             let mut stripe = Stripe {
                 whole,
-                repairs,
+                repairs: vec![repairs[0].clone(); repairs.len()],
                 count: 3,
                 data: BTreeMap::from([(0, b"abc".to_vec())]),
             };
+            assert!(stripe.recover().unwrap().is_empty());
+            stripe.repairs = repairs;
             assert_eq!(
                 stripe.recover().unwrap(),
                 vec![b"defghi".to_vec(), b"jk".to_vec()]
             );
         }
     }
+
+    #[test]
+    fn recover_more_than_forty_missing_symbols() {
+        let packets: Vec<_> = (0..21u8).map(|byte| vec![byte, byte + 1]).collect();
+        let count = packets.len();
+        let mut stripes = Stripes::default();
+        let mut coefficients_for_packets = [0; 42];
+        for seed in 0..(2 * count + 8) as u32 {
+            coefficients(seed, &mut coefficients_for_packets);
+            let mut symbol = [0; 3];
+            for (bytes, &factor) in packets.iter().flatten().zip(&coefficients_for_packets) {
+                add(&mut symbol, &[0, 1, *bytes], factor);
+            }
+
+            let mut frame = vec![];
+            put(&mut frame, 1);
+            put(&mut frame, count as u64 - 1);
+            put(&mut frame, count as u64);
+            frame.extend(seed.to_be_bytes());
+            put(&mut frame, symbol.len() as u64);
+            frame.extend(symbol);
+            let recovered = stripes.repair(&mut frame.as_slice(), false, 1, 22).unwrap();
+            if !recovered.is_empty() {
+                assert_eq!(recovered, packets);
+                return;
+            }
+        }
+        panic!("the stripe should be recoverable within the repair limit");
+    }
+
     #[test]
     fn refuse_corrupt_symbol() {
         let mut stripe = Stripe {

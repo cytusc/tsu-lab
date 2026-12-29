@@ -4,18 +4,19 @@
 
 在项目根目录执行 `cargo test --locked` 和 `cargo fmt --check`。单元测试覆盖五种出站的创建、编码和 URI 错误、重放窗口、路径反馈、整数边界、FEC 恢复和畸形数据。FEC 测试向量来自 Tsubasa 09bcc544 的 Go 函数 fec.NewBlock，原始字节为 abc、defghi、jk。整包和分半两种形式都丢弃后两个源包。CLI 测试检查示例配置以及拒绝非回环 HTTP 订阅时的错误脱敏。
 
-## TSUI
+交付快速验证可执行 `cargo test --locked --bin tsu-lab --test cli`。使用独立临时目录检查 Release 包内的 `--help`、`--version`、`--config example.toml --check`、ZIP 文件清单、许可证和校验清单。控制与订阅使用回环端口和合成内容，记录源码测试、实际打包及平台运行各自的结果。
 
-使用独立配置和空闲的回环端口。启动客户端后让 TSUI 指向同一控制地址。可用以下命令读取运行状态和切换演示节点。
+## 独立控制服务
+
+使用独立配置和空闲的回环端口。以下命令读取运行状态、切换演示节点并退出。
 
 ```bat
-tsubasa-tui.exe --control 127.0.0.1:19361 status
 curl.exe -fsS http://127.0.0.1:19361/status
 curl.exe -fsS -X POST "http://127.0.0.1:19361/switch?exit=demo"
 curl.exe -fsS -X POST http://127.0.0.1:19361/quit
 ```
 
-测试订阅刷新时，以纯文本 POST 订阅地址到 /subscription。订阅返回非法内容应得到 HTTP 502，随后查询 /status 须保留原出口。请求使用其他 Host 或携带跨站 Origin 应返回 HTTP 403。不要将生产订阅写入命令行、测试用例或日志。
+测试订阅刷新时，以纯文本 POST 订阅地址到 `/subscription`。成功后检查 `updated` 和 `last_result = success`。返回非法内容应得到 HTTP 502，`last_result` 变为 `failed`，`updated` 和 `/status` 的 `active` 保持上次成功的值。用受控回环响应观察 `refreshing`，第二个刷新应返回 HTTP 409。请求使用其他 Host 或携带跨站 Origin 应返回 HTTP 403。不要将生产订阅写入命令行、测试用例或日志。
 
 ## Tsubasa 互通条件
 

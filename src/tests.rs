@@ -1,4 +1,4 @@
-use crate::nodes::{links, parse};
+use crate::nodes::{links, parse, parse_subscription};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -15,7 +15,7 @@ async fn five_outbounds() {
         ss.replace('=', "%3D")
     );
     for body in [STANDARD.encode(&uri), URL_SAFE_NO_PAD.encode(&uri), uri] {
-        let nodes = parse(&links(&body).unwrap()).unwrap();
+        let nodes = parse_subscription(&body, false).unwrap();
         assert_eq!(
             nodes.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
             ["vmess", "vless", "hysteria2", "ss", "tsubasa"]
@@ -51,4 +51,97 @@ fn fail_closed() {
     }
     assert!(links("").is_err());
     assert!(links(&"x".repeat(20000)).is_err());
+}
+
+#[tokio::test]
+async fn mihomo_subscription_outbounds() {
+    let id = "00112233-4455-4677-8899-aabbccddeeff";
+    let key = URL_SAFE_NO_PAD.encode([7; 32]);
+    let yaml = format!(
+        r#"
+# Clash subscription
+port: 7890
+proxies:
+  - {{name: ws, type: vless, server: example.org, port: 443, uuid: {id}, tls: true, network: ws, ws-opts: {{path: 'relative path?ed=256&trial=1'}}}}
+  - {{name: grpc, type: vless, server: example.org, port: 443, uuid: {id}, tls: true, network: grpc, grpc-opts: {{grpc-service-name: test}}}}
+  - {{name: vision, type: vless, server: example.org, port: 443, uuid: {id}, tls: true, flow: xtls-rprx-vision, servername: example.org, client-fingerprint: random, reality-opts: {{public-key: {key}, short-id: '01'}}}}
+  - {{name: reality-ws, type: vless, server: example.org, port: 443, uuid: {id}, tls: true, network: ws, servername: example.org, client-fingerprint: random, reality-opts: {{public-key: {key}, short-id: '02'}}, ws-opts: {{path: '%2Fsocket'}}}}
+  - {{name: vmess, type: vmess, server: example.org, port: 443, uuid: {id}, tls: true, cipher: auto}}
+  - {{name: anytls, type: anytls, server: example.org, port: 443, password: fixture, skip-cert-verify: true}}
+  - {{name: trojan, type: trojan, server: example.org, port: 443, password: fixture}}
+  - {{name: trojan-ws, type: trojan, server: example.org, port: 443, password: fixture, network: ws, ws-opts: {{path: '?trial=1'}}}}
+  - {{name: ss-aes, type: ss, server: example.org, port: 443, password: fixture, cipher: aes-256-gcm}}
+  - {{name: ss-chacha, type: ss, server: example.org, port: 443, password: fixture, cipher: chacha20-ietf-poly1305}}
+  - {{name: hy2, type: hysteria2, server: example.org, port: 443, password: fixture, ports: '443-445'}}
+  - {{name: hy2-obfs, type: hysteria2, server: example.org, port: 443, password: fixture, ports: '443-445', obfs: salamander, obfs-password: fixture}}
+proxy-groups:
+  - {{name: group, type: url-test, proxies: [ws], url: https://example.org/}}
+rules:
+  - MATCH,group
+"#
+    );
+    let nodes = parse_subscription(&yaml, false).unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
+        [
+            "vless",
+            "vless",
+            "vless",
+            "vless",
+            "vmess",
+            "anytls",
+            "trojan",
+            "trojan",
+            "ss",
+            "ss",
+            "hysteria2",
+            "hysteria2",
+        ]
+    );
+}
+
+#[test]
+fn mihomo_subscription_rejects_invalid_collection() {
+    for yaml in [
+        "proxies: []",
+        "proxy-providers: {remote: {url: 'https://example.org/'}}",
+        "proxies: [{name: fixture, type: direct}]",
+        "proxies: [{name: fixture, type: trojan, server: example.org, port: 443}]",
+    ] {
+        let error = parse_subscription(yaml, false)
+            .err()
+            .expect("invalid YAML accepted");
+        assert!(!error.contains("fixture"));
+    }
+}
+
+#[tokio::test]
+async fn imports_existing_tls_transports_and_normalizes_ipv6_endpoints() {
+    let id = "00112233-4455-4677-8899-aabbccddeeff";
+    let vmess = STANDARD.encode(format!(
+        r#"{{"ps":"vm","add":"[::1]","port":443,"id":"{id}","net":"tcp","tls":"tls"}}"#
+    ));
+    let links = format!(
+        "vless://{id}@[::1]:443?security=tls&type=ws&sni=example.invalid&path=%2Fsocket&host=example.invalid#ws\nvmess://{vmess}\ntrojan://test%3Acredential@[::1]:443?sni=example.invalid#tr\nanytls://fixture@[::1]:443?sni=example.invalid&alpn=h2#at"
+    );
+    let nodes = parse_subscription(&links, false).unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
+        ["vless", "vmess", "trojan", "anytls"]
+    );
+    assert!(nodes.iter().all(|n| n.server == "[::1]:443"));
+    let yaml =
+        "proxies: [{name: fixture, type: anytls, server: '[::1]', port: '443', password: fixture}]";
+    assert_eq!(
+        parse_subscription(yaml, false).unwrap()[0].server,
+        "[::1]:443"
+    );
+    assert!(parse_subscription("trojan://fixture@example.invalid:443?alpn=h2", false).is_err());
+    assert!(
+        parse_subscription(
+            "anytls://fixture@example.invalid:443?allowInsecure=1",
+            false
+        )
+        .is_err()
+    );
 }

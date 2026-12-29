@@ -28,10 +28,20 @@ async fn local(
 async fn status(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
     let connections = a.connections.lock().unwrap();
-    let servers=s.nodes.iter().map(|n|json!({"name":n.name,"connections":connections.values().filter(|c|c["exit"]==n.name).count(),"in_use":n.name==s.active,"lanes":[],"rtt_ms":null})).collect::<Vec<_>>();
-    Json(
-        json!({"version":concat!("tsu-lab-",env!("CARGO_PKG_VERSION")),"active":s.active,"exits":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"servers":servers,"paths":[],"lanes":[],"stats":{"bytes_up":a.up.load(Relaxed),"bytes_down":a.down.load(Relaxed)},"protocol":s.current().map(|n|n.kind.clone())}),
-    )
+    let servers = s.nodes.iter().map(|n| {
+        let count = connections.values().filter(|(node, _)| Arc::ptr_eq(node, n)).count();
+        json!({"name":n.name,"connections":count,"in_use":n.name==s.active,"lanes":[],"rtt_ms":null})
+    }).collect::<Vec<_>>();
+    Json(json!({
+        "version":concat!("tsu-lab-",env!("CARGO_PKG_VERSION")),
+        "active":s.active,"exits":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),
+        "servers":servers,"paths":[],"lanes":[],
+        "stats":{
+            "bytes_up":a.up.load(Relaxed),"bytes_down":a.down.load(Relaxed),
+            "active_connections":connections.len(),"total_connections":a.total_connections.load(Relaxed),
+        },
+        "protocol":s.current().map(|n|n.kind.clone()),
+    }))
 }
 async fn fields(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
@@ -78,26 +88,71 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
 async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
     let configured = !s.subscription.is_empty();
-    Json(
-        json!({"url":if configured{"configured"}else{""},"nodes":if configured{s.nodes.len()}else{0},"updated":s.updated}),
-    )
+    Json(json!({
+        "url": if configured { "configured" } else { "" },
+        "nodes": if configured { s.nodes.len() } else { 0 },
+        "updated": s.updated,
+        "configured": configured,
+        "effective_nodes": s.nodes.len(),
+        "refreshing": a.refreshing.try_lock().is_err(),
+        "last_result": s.refresh_result,
+        "active_valid": s.current().is_some(),
+    }))
 }
+fn refreshed_active(state: &State, nodes: &[Arc<Node>]) -> String {
+    if let Some(current) = state.current() {
+        let same_source = |n: &&Arc<Node>| n.source_name == current.source_name;
+        if let Some(node) = nodes
+            .iter()
+            .filter(same_source)
+            .find(|n| {
+                n.kind == current.kind && n.server == current.server && n.name == current.name
+            })
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .filter(same_source)
+                    .find(|n| n.kind == current.kind && n.server == current.server)
+            })
+        {
+            return node.name.clone();
+        }
+        if !current.source_name.is_empty() && state.nodes.iter().filter(same_source).count() == 1 {
+            let mut candidates = nodes.iter().filter(same_source);
+            if let Some(node) = candidates.next()
+                && candidates.next().is_none()
+            {
+                return node.name.clone();
+            }
+        }
+    }
+    nodes[0].name.clone()
+}
+
 async fn reload(Shared(a): Shared<App>, body: String) -> std::result::Result<String, Code> {
     if a.tun {
         return Err(Code::CONFLICT);
     }
+    let _refresh = a.refreshing.try_lock().map_err(|_| Code::CONFLICT)?;
     let url = if body.trim().is_empty() {
         a.state.read().await.subscription.clone()
     } else {
         body.trim().to_owned()
     };
-    let nodes = fetch(&url).await.map_err(|_| Code::BAD_GATEWAY)?;
+    let result = fetch(&url, a.allow_insecure_node_tls).await;
     let mut s = a.state.write().await;
-    if !nodes.iter().any(|n| n.name == s.active) {
-        s.active = nodes[0].name.clone()
-    }
+    let nodes = match result {
+        Ok(nodes) => nodes,
+        Err(reason) => {
+            s.refresh_result = Some("failed");
+            eprintln!("subscription refresh failed: {reason}");
+            return Err(Code::BAD_GATEWAY);
+        }
+    };
+    s.active = refreshed_active(&s, &nodes);
     s.subscription = url;
     s.nodes = nodes;
+    s.refresh_result = Some("success");
     s.updated = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -122,7 +177,7 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
                         .lock()
                         .unwrap()
                         .values()
-                        .cloned()
+                        .map(|(_, entry)| entry.clone())
                         .collect::<Vec<_>>(),
                 )
             }),
@@ -145,4 +200,59 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
         .layer(middleware::from_fn_with_state(a.clone(), local))
         .with_state(a);
     axum::serve(listener, router).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_refresh_and_duplicate_reorder_preserve_selection() {
+        let first = "tsubasa://fixture@127.0.0.1:15100#shared".to_owned();
+        let second = "tsubasa://fixture@127.0.0.1:15200#shared".to_owned();
+        let original = nodes::parse(&[first.clone(), second.clone()]).unwrap();
+        let reversed = nodes::parse(&[second, first]).unwrap();
+        let app = Arc::new(Kernel {
+            connections: Default::default(),
+            total_connections: 0.into(),
+            refreshing: Default::default(),
+            state: RwLock::new(State {
+                active: original[1].name.clone(),
+                nodes: original,
+                subscription: String::new(),
+                updated: String::new(),
+                refresh_result: None,
+            }),
+            up: 0.into(),
+            down: 0.into(),
+            listen: "127.0.0.1:19360".parse().unwrap(),
+            control: "127.0.0.1:19361".parse().unwrap(),
+            tun: false,
+            allow_insecure_node_tls: false,
+            stop: Default::default(),
+        });
+        let gate = app.refreshing.lock().await;
+        let Json(initial) = subscription(Shared(app.clone())).await;
+        assert_eq!(initial["refreshing"], true);
+        assert!(initial["last_result"].is_null());
+        assert_eq!(initial["effective_nodes"], 2);
+        assert_eq!(
+            reload(Shared(app.clone()), String::new()).await,
+            Err(Code::CONFLICT)
+        );
+        drop(gate);
+        assert_eq!(
+            reload(Shared(app.clone()), "http://example.invalid/fixture".into()).await,
+            Err(Code::BAD_GATEWAY)
+        );
+        let Json(failed) = subscription(Shared(app.clone())).await;
+        assert_eq!(failed["refreshing"], false);
+        assert_eq!(failed["last_result"], "failed");
+        assert_eq!(failed["active_valid"], true);
+        let state = app.state.read().await;
+        assert_eq!(state.current().unwrap().server, "127.0.0.1:15200");
+        assert_eq!(refreshed_active(&state, &reversed), reversed[0].name);
+        assert!(state.subscription.is_empty());
+        assert!(state.updated.is_empty());
+    }
 }

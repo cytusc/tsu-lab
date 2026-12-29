@@ -35,3 +35,24 @@ fn refuse_remote_plain_http_without_echoing_url() {
     assert!(message.contains("HTTPS"));
     assert!(!message.contains("fixture-private-token"));
 }
+
+#[test]
+fn help_version_and_offline_check() {
+    let help = kernel().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--check"));
+    let version = kernel().arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
+    let bad = kernel().arg("--bogus").output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let checked = kernel()
+        .env("TSULAB_SUBSCRIPTION", "http://127.0.0.1:1/fixture-token")
+        .args(["--config", "example.toml", "--check"])
+        .output()
+        .unwrap();
+    assert!(checked.status.success());
+    let output = String::from_utf8_lossy(&checked.stdout);
+    assert!(output.contains("offline"));
+    assert!(!output.contains("fixture-token"));
+}

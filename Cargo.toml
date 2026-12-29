@@ -1,6 +1,6 @@
 [package]
 name = "tsu-lab"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 publish = false
 license-file = "LICENSE"
@@ -15,7 +15,7 @@ url = "2"
 percent-encoding = "2"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","stream"] }
-meow-config = { version = "=0.33.3", default-features = false, features = ["ss","vless","vmess","hysteria2"] }
+meow-config = { version = "=0.33.3", default-features = false, features = ["anytls", "hysteria2", "ss", "trojan", "vless", "vless-vision", "vmess"] }
 meow-common = "=0.33.3"
 tun2proxy = { version = "=0.8.10", default-features = false }
 argon2 = "0.5"
@@ -31,3 +31,7 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# Keep both BoringSSL libraries on the release CRT in MSVC dev builds.
+[profile.dev.package.boring-sys]
+opt-level = 1
