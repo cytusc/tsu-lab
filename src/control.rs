@@ -40,6 +40,8 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
             "bytes_up":a.up.load(Relaxed),"bytes_down":a.down.load(Relaxed),
             "active_connections":connections.len(),"total_connections":a.total_connections.load(Relaxed),
         },
+        "udp_targets":s.current().is_some_and(|n| n.udp().is_some()),
+        "tun":a.tun,
         "protocol":s.current().map(|n|n.kind.clone()),
     }))
 }
@@ -118,6 +120,9 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
     let mut s = a.state.write().await;
     if !s.nodes.iter().any(|n| n.name == *name) {
         return Code::NOT_FOUND;
+    }
+    if a.tun && s.nodes.iter().any(|n| n.name == *name && n.udp().is_none()) {
+        return Code::NOT_IMPLEMENTED;
     }
     s.active = name.clone();
     Code::OK

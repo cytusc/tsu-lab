@@ -7,6 +7,28 @@ fn kernel() -> Command {
 }
 
 #[test]
+fn managed_adapter_is_check_only() {
+    let path = std::env::temp_dir().join(format!("tsulab-{}-adapter.toml", std::process::id()));
+    let raw = include_str!("../example.toml").replace(
+        "mode = \"proxy\"",
+        "mode = \"adapter\"\nmanaged-adapter = true\ntun-mtu = 1400",
+    );
+    std::fs::write(&path, &raw).unwrap();
+    let check = || {
+        kernel()
+            .arg("--config")
+            .arg(&path)
+            .arg("--check")
+            .output()
+            .unwrap()
+    };
+    assert!(check().status.success());
+    std::fs::write(&path, raw.replace("1400", "100")).unwrap();
+    assert!(!check().status.success());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn tsui_config_check() {
     let output = kernel()
         .args(["-config", "example.toml", "--check"])

@@ -29,10 +29,17 @@ fn socks_reply(code: u8) -> [u8; 10] {
     [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
 }
 
+#[derive(Debug, PartialEq)]
+enum Command {
+    Http,
+    Connect,
+    Associate,
+}
+
 async fn request(
     c: &mut (impl AsyncBufReadExt + Unpin),
     reply: &mut (impl AsyncWriteExt + Unpin),
-) -> io::Result<(String, u16, bool)> {
+) -> io::Result<(String, u16, Command)> {
     let first = c.read_u8().await?;
     if first == 5 {
         let count = c.read_u8().await? as usize;
@@ -46,7 +53,7 @@ async fn request(
         reply.write_all(&[5, 0]).await?;
         let mut h = [0; 4];
         c.read_exact(&mut h).await?;
-        if h[0] != 5 || h[2] != 0 || h[1] != 1 {
+        if h[0] != 5 || h[2] != 0 || !matches!(h[1], 1 | 3) {
             reply
                 .write_all(&socks_reply(if h[0] == 5 && h[2] == 0 { 7 } else { 1 }))
                 .await?;
@@ -66,11 +73,14 @@ async fn request(
             }
         };
         let port = c.read_u16().await?;
+        if h[1] == 3 {
+            return Ok((host, port, Command::Associate));
+        }
         if !valid_target(&host, port) {
             reply.write_all(&socks_reply(1)).await?;
             return Err(invalid());
         }
-        return Ok((host, port, false));
+        return Ok((host, port, Command::Connect));
     }
     if first != b'C' {
         return Err(invalid());
@@ -111,15 +121,32 @@ async fn request(
     {
         return Err(invalid());
     }
-    Ok((host.to_owned(), port, true))
+    Ok((host.to_owned(), port, Command::Http))
 }
 async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     let local = c.peer_addr()?;
     let (read, mut write) = c.split();
     let mut read = BufReader::with_capacity(1024, read);
-    let (host, port, http) =
+    let (host, port, command) =
         tokio::time::timeout(Duration::from_secs(8), request(&mut read, &mut write)).await??;
     let node = app.state.read().await.current();
+    if command == Command::Associate {
+        let Some(proxy) = node.as_ref().and_then(|n| n.udp()) else {
+            return write.write_all(&socks_reply(7)).await;
+        };
+        return crate::udp::associate(
+            &mut read,
+            &mut write,
+            local,
+            &host,
+            port,
+            proxy,
+            app.listen.ip(),
+            &app.stop,
+        )
+        .await;
+    }
+    let http = command == Command::Http;
     let opened = match node {
         Some(node) => node.dial(&host, port).await.map(|stream| (stream, node)),
         None => Err("no node"),
@@ -215,6 +242,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn managed_udp_handshake() {
+        let mut input = &b"\x05\x01\x00\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00"[..];
+        let mut reply = Vec::new();
+        assert_eq!(
+            request(&mut input, &mut reply).await.unwrap(),
+            ("0.0.0.0".into(), 0, Command::Associate)
+        );
+        assert_eq!(reply, [5, 0]);
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_targets_and_reports_socks_errors() {
         for authority in ["[::1:443", "::1]:443", "[example.org]:443", "example.org:0"] {
             let bytes = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
@@ -227,9 +265,9 @@ mod tests {
         let mut bytes = &b"CONNECT [::1]:443 HTTP/1.1\r\n\r\n"[..];
         assert_eq!(
             request(&mut bytes, &mut tokio::io::sink()).await.unwrap(),
-            ("::1".into(), 443, true)
+            ("::1".into(), 443, Command::Http)
         );
-        for (cmd, atyp, code) in [(3, 1, 7), (1, 99, 8)] {
+        for (cmd, atyp, code) in [(2, 1, 7), (1, 99, 8)] {
             let bytes = [5, 1, 0, 5, cmd, 0, atyp];
             let mut reply = Vec::new();
             assert!(request(&mut &bytes[..], &mut reply).await.is_err());
@@ -251,7 +289,7 @@ mod tests {
             let mut read = BufReader::with_capacity(1024, bytes.as_bytes());
             let result = request(&mut read, &mut tokio::io::sink()).await;
             if len == 16384 {
-                assert_eq!(result.unwrap(), ("example.org".into(), 443, true));
+                assert_eq!(result.unwrap(), ("example.org".into(), 443, Command::Http));
                 let mut payload = Vec::new();
                 read.read_to_end(&mut payload).await.unwrap();
                 assert_eq!(payload, b"payload");

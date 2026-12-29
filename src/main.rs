@@ -1,10 +1,12 @@
 mod control;
 mod fec;
 mod inbound;
+mod managed;
 mod nodes;
 #[cfg(test)]
 mod tests;
 mod tsu;
+mod udp;
 use nodes::Node;
 use std::{
     net::SocketAddr,
@@ -85,7 +87,9 @@ async fn fetch(address: &str, allow_insecure_node_tls: bool) -> Result<Vec<Arc<N
 async fn launch() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut path = PathBuf::from("yamabiko.toml");
+    let mut supervised = false;
     let mut check = false;
+    let mut preflight = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--inspect-nodes" | "--split-mihomo") => return nodes::inspect(),
@@ -101,6 +105,9 @@ async fn launch() -> Result<()> {
             }
             Some("-config" | "--config") => path = args.next().ok_or("missing path")?.into(),
             Some("--check") => check = true,
+            Some("--supervised") => supervised = true,
+            Some("--managed-preflight") => preflight = true,
+            Some("--managed-released") => return managed::Plan::released().await,
             _ => return Err("invalid argument; see --help"),
         }
     }
@@ -139,6 +146,12 @@ async fn launch() -> Result<()> {
         "adapter" => true,
         _ => return Err("invalid mode"),
     };
+    let managed = doc.contains_key("managed-adapter");
+    if (managed && (!tun || doc["managed-adapter"].as_bool() != Some(true)))
+        || (preflight && !managed)
+    {
+        return Err("invalid managed adapter configuration");
+    }
     let active = get("active")?;
     let tun_name = get("tun")?;
     let mtu = if tun {
@@ -173,6 +186,9 @@ async fn launch() -> Result<()> {
         })
         .transpose()?
         .unwrap_or(false);
+    if managed && !subscription.is_empty() {
+        return Err("managed TUN requires projected nodes");
+    }
     let nodes = if !subscription.is_empty() {
         if check {
             subscription_url(&subscription)?;
@@ -207,7 +223,7 @@ async fn launch() -> Result<()> {
     } else {
         active.to_owned()
     };
-    let state = State {
+    let mut state = State {
         nodes,
         active,
         subscription,
@@ -217,14 +233,35 @@ async fn launch() -> Result<()> {
     if state.current().is_none() {
         return Err("unknown active node");
     }
-    if tun
-        && state
-            .nodes
-            .iter()
-            .any(|node| node.server.parse::<SocketAddr>().is_err())
-    {
-        return Err("adapter mode needs IP-literal node endpoints to prevent routing loops");
+    if tun && !check {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            for node in &mut state.nodes {
+                Arc::get_mut(node).ok_or("shared node")?.pin().await?;
+            }
+            Ok::<_, &'static str>(())
+        })
+        .await
+        .map_err(|_| "node DNS timeout")??;
     }
+    if managed && !check && !preflight {
+        // TSUI sends the byte only after assigning the child to its Job.
+        use std::io::Read;
+        let mut permit = [0];
+        if !supervised || std::io::stdin().read_exact(&mut permit).is_err() || permit != [1] {
+            return Err("managed TUN requires host supervision");
+        }
+    }
+    let plan = if managed && !check {
+        let plan = managed::Plan::new(tun_name, &state, &doc)?;
+        plan.apply(if preflight { "check" } else { "create" })
+            .await?;
+        if preflight {
+            return Ok(());
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let mut counts = std::collections::BTreeMap::new();
     for n in &state.nodes {
         *counts.entry(&n.kind).or_insert(0) += 1;
@@ -253,17 +290,20 @@ async fn launch() -> Result<()> {
         up: 0.into(),
         down: 0.into(),
     });
+    let adapter_stop = tun2proxy::CancellationToken::new();
     let mut adapter = if tun {
         let mut options = tun2proxy::Args::default();
         options
-            .setup(true)
+            .setup(!managed)
             .proxy(
                 format!("socks5://{listen}")
                     .parse()
                     .map_err(|_| "bad proxy")?,
             )
             .dns(tun2proxy::ArgDns::Virtual);
-        if !tun_name.is_empty() {
+        if let Some(plan) = &plan {
+            options.tun(plan.name.clone());
+        } else if !tun_name.is_empty() {
             options.tun(tun_name.to_owned());
         }
         for n in &app.state.read().await.nodes {
@@ -280,8 +320,22 @@ async fn launch() -> Result<()> {
             options,
             mtu,
             false,
-            stop.clone(),
+            adapter_stop.clone(),
         )))
+    } else {
+        None
+    };
+    let mut network = if let Some(plan) = &plan {
+        match plan.start().await {
+            Ok(network) => Some(network),
+            Err(error) => {
+                adapter_stop.cancel();
+                if let Some(task) = adapter {
+                    let _ = task.await;
+                }
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -289,6 +343,16 @@ async fn launch() -> Result<()> {
     let result = tokio::select! {
         signal = tokio::signal::ctrl_c() => signal.map_err(|_| "cannot listen for Ctrl+C"),
         _ = stop.cancelled() => Ok(()),
+        _ = async {
+            if let Some(network) = network.as_mut() {
+                let _ = network.exited().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            network = None;
+            Err("managed network helper exited")
+        },
         _ = inbound::run(listener, app.clone()) => Err("inbound stopped"),
         _ = control::run(api, app.clone()) => Err("control stopped"),
         _ = async {
@@ -302,11 +366,17 @@ async fn launch() -> Result<()> {
             Err("adapter stopped")
         },
     };
+    let cleanup = if let Some(network) = network.as_mut() {
+        network.stop().await
+    } else {
+        Ok(())
+    };
     stop.cancel();
+    adapter_stop.cancel();
     if let Some(t) = adapter {
         let _ = t.await;
     }
-    result
+    result.and(cleanup)
 }
 #[tokio::main]
 async fn main() {

@@ -20,6 +20,7 @@ pub struct Node {
     pub server: String,
     pub kind: String,
     engine: Engine,
+    endpoint_spec: Option<Value>,
 }
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -283,7 +284,7 @@ pub fn inspect() -> Result<()> {
     let result: Vec<_> = entries
         .iter()
         .map(|entry| match managed_node(entry) {
-            Ok(node) => json!({"name":node.source_name,"server":node.server,"kind":node.kind}),
+            Ok(node) => json!({"name":node.source_name,"server":node.server,"kind":node.kind,"udp":node.udp().is_some()}),
             Err(_) => Value::Null,
         })
         .collect();
@@ -438,6 +439,7 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
         } else {
             format!("{host}:{port}")
         };
+        let endpoint_spec = host.parse::<std::net::IpAddr>().is_err().then(|| v.clone());
         let engine = if kind == "tsubasa" {
             Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
         } else {
@@ -446,6 +448,9 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
                 && !v["alpn"].as_array().is_some_and(Vec::is_empty)
             {
                 return Err("explicit Trojan ALPN unsupported");
+            }
+            if v.get("udp").is_none() && v["flow"] != "xtls-rprx-vision" {
+                v["udp"] = json!(true);
             }
             v["name"] = json!(name);
             let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
@@ -470,11 +475,48 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
             kind,
             server,
             engine,
+            endpoint_spec,
         }));
     }
     Ok(nodes)
 }
 impl Node {
+    pub async fn pin(&mut self) -> Result<()> {
+        let Some(mut v) = self.endpoint_spec.take() else {
+            return Ok(());
+        };
+        let host = v["server"].clone();
+        let addr = tokio::net::lookup_host(&self.server)
+            .await
+            .map_err(|_| "node DNS failed")?
+            .find(|a| a.is_ipv4())
+            .ok_or("node has no IPv4 address")?;
+        v["server"] = json!(addr.ip());
+        let key = if matches!(self.kind.as_str(), "vless" | "vmess") {
+            "servername"
+        } else {
+            "sni"
+        };
+        if v[key].as_str().unwrap_or_default().is_empty() {
+            v[key] = host.clone();
+        }
+        if v["network"] == "ws" && v["ws-opts"]["headers"]["Host"].is_null() {
+            v["ws-opts"]["headers"]["Host"] = host;
+        }
+        v["name"] = json!(self.name);
+        let mut pinned = parse_specs(std::iter::once(Ok(v)))?;
+        let node = Arc::try_unwrap(pinned.remove(0)).map_err(|_| "shared node")?;
+        self.server = node.server;
+        self.engine = node.engine;
+        Ok(())
+    }
+
+    pub fn udp(&self) -> Option<&Arc<dyn Proxy>> {
+        match &self.engine {
+            Engine::Native(p) if p.support_udp() => Some(p),
+            _ => None,
+        }
+    }
     pub async fn dial(&self, host: &str, port: u16) -> Result<Stream> {
         tokio::time::timeout(Duration::from_secs(18), async {
             match &self.engine {
