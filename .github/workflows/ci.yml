@@ -37,10 +37,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
-            $nasmDir = Join-Path $env:RUNNER_TEMP 'nasm'
-            choco install nasm -y --install-arguments "/D=$nasmDir"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $env:Path = "$nasmDir;$env:Path"
+            $nasmVersion = '2.16.03'
+            $nasmBase = 'https://www.nasm.us/pub/nasm/releasebuilds'
+            $nasmFile = "nasm-$nasmVersion-win64.zip"
+            $nasmZip = Join-Path $env:RUNNER_TEMP $nasmFile
+            $nasmUri = "$nasmBase/$nasmVersion/win64/$nasmFile"
+            Invoke-WebRequest $nasmUri -OutFile $nasmZip
+            Expand-Archive $nasmZip -DestinationPath $env:RUNNER_TEMP
+            $env:Path = "$env:RUNNER_TEMP\nasm-$nasmVersion;$env:Path"
           }
           Get-Command cmake, cl, ninja, nasm -ErrorAction Stop | Out-Null
           $env:CMAKE_GENERATOR = 'Ninja'
