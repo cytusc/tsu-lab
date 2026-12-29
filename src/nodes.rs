@@ -16,6 +16,7 @@ pub enum Engine {
 pub struct Node {
     pub name: String,
     pub source_name: String,
+    pub connection_id: [u8; 32],
     pub server: String,
     pub kind: String,
     engine: Engine,
@@ -212,6 +213,84 @@ fn spec(link: &str) -> Result<Value> {
     }
     Ok(v)
 }
+// Managed entries may also be individual Mihomo proxies wrapped in JSON.
+fn managed_node(entry: &str) -> Result<Arc<Node>> {
+    let mut nodes = if entry.starts_with('{') {
+        parse_subscription(entry, false)?
+    } else {
+        parse(&[entry.to_owned()])?
+    };
+    if nodes.len() != 1 {
+        return Err("expected one proxy");
+    }
+    Ok(nodes.remove(0))
+}
+
+pub fn managed(entries: &[String], names: &[String]) -> Result<Vec<Arc<Node>>> {
+    if entries.is_empty() || entries.len() > 512 || entries.len() != names.len() {
+        return Err("invalid managed collection");
+    }
+    entries
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(i, (entry, name))| {
+            if name.is_empty()
+                || name.len() > 256
+                || name.chars().any(char::is_control)
+                || names[..i].contains(name)
+            {
+                return Err("invalid managed name");
+            }
+            let mut node = managed_node(entry)?;
+            Arc::get_mut(&mut node)
+                .ok_or("shared node")?
+                .name
+                .clone_from(name);
+            Ok(node)
+        })
+        .collect()
+}
+
+// Private stdin/stdout pipe. Never print the input or parser errors to diagnostics.
+pub fn inspect() -> Result<()> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin()
+        .take(16 * 1024 * 1024)
+        .read_to_string(&mut input)
+        .map_err(|_| "read failed")?;
+    if std::env::args().nth(1).as_deref() == Some("--split-mihomo") {
+        let proxies = meow_config::parse_raw_yaml(&input)
+            .map_err(|_| "invalid subscription YAML")?
+            .proxies
+            .ok_or("missing proxies")?;
+        if proxies.len() > 512 {
+            return Err("too many entries");
+        }
+        let entries: Vec<_> = proxies
+            .into_iter()
+            .map(|proxy| json!({"proxies":[proxy]}).to_string())
+            .filter(|entry| managed_node(entry).is_ok())
+            .collect();
+        println!("{}", json!(entries));
+        return Ok(());
+    }
+    let entries: Vec<String> = serde_json::from_str(&input).map_err(|_| "invalid request")?;
+    if entries.len() > 512 {
+        return Err("too many entries");
+    }
+    let result: Vec<_> = entries
+        .iter()
+        .map(|entry| match managed_node(entry) {
+            Ok(node) => json!({"name":node.source_name,"server":node.server,"kind":node.kind}),
+            Err(_) => Value::Null,
+        })
+        .collect();
+    println!("{}", Value::Array(result));
+    Ok(())
+}
+
 pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
     parse_specs(uris.iter().map(|line| spec(line)))
 }
@@ -342,6 +421,9 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
         .ok_or("bad port")?;
         v["server"] = json!(host);
         v["port"] = json!(port);
+        use sha2::{Digest, Sha256};
+        v.as_object_mut().ok_or("invalid node")?.remove("name");
+        let connection_id = Sha256::digest(v.to_string()).into();
         if name.is_empty() {
             name = format!("{kind}-{}", i + 1)
         }
@@ -384,6 +466,7 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
         nodes.push(Arc::new(Node {
             name,
             source_name,
+            connection_id,
             kind,
             server,
             engine,

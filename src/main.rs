@@ -88,6 +88,7 @@ async fn launch() -> Result<()> {
     let mut check = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--inspect-nodes" | "--split-mihomo") => return nodes::inspect(),
             Some("-version" | "--version") => {
                 println!("tsu-lab {} (Rust)", env!("CARGO_PKG_VERSION"));
                 return Ok(());
@@ -189,7 +190,17 @@ async fn launch() -> Result<()> {
             .iter()
             .map(|v| v.as_str().map(str::to_owned).ok_or("invalid node"))
             .collect::<Result<Vec<_>>>()?;
-        nodes::parse(&entries)?
+        if let Some(names) = doc.get("managed-names") {
+            let names = names
+                .as_array()
+                .ok_or("invalid names")?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or("invalid name"))
+                .collect::<Result<Vec<_>>>()?;
+            nodes::managed(&entries, &names)?
+        } else {
+            nodes::parse(&entries)?
+        }
     };
     let active = if active.is_empty() {
         nodes[0].name.clone()

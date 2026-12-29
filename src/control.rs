@@ -49,6 +49,43 @@ async fn fields(Shared(a): Shared<App>) -> Json<Value> {
         json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":{},"names_enabled":false}),
     )
 }
+async fn measure(n: &Node) -> Value {
+    let start = std::time::Instant::now();
+    let udp = matches!(n.kind.as_str(), "tsubasa" | "hysteria2");
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        if udp {
+            n.dial("example.com", 443).await.is_ok()
+        } else {
+            tokio::net::TcpStream::connect(&n.server).await.is_ok()
+        }
+    })
+    .await;
+    let ok = matches!(result, Ok(true));
+    json!({"name":n.name,"transport":n.kind,"ok":ok,"method":if udp{"协议"}else{"TCP"},
+        "timeout":result.is_err(),"rtt_ms":if ok{Some(start.elapsed().as_millis().max(1))}else{None}})
+}
+
+async fn probe(
+    Shared(a): Shared<App>,
+    Query(q): Query<HashMap<String, String>>,
+) -> std::result::Result<Json<Value>, Code> {
+    static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let index = q
+        .get("index")
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or(Code::BAD_REQUEST)?;
+    let node = a
+        .state
+        .read()
+        .await
+        .nodes
+        .get(index)
+        .cloned()
+        .ok_or(Code::NOT_FOUND)?;
+    let _permit = LIMIT.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
+    Ok(Json(measure(&node).await))
+}
+
 async fn list(Shared(a): Shared<App>) -> Json<Value> {
     let nodes = a.state.read().await.nodes.clone();
     let mut tasks = tokio::task::JoinSet::new();
@@ -56,15 +93,15 @@ async fn list(Shared(a): Shared<App>) -> Json<Value> {
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     for (i, n) in nodes.into_iter().enumerate() {
         let permits = permits.clone();
-        tasks.spawn(async move{
-   let _p=permits.acquire().await.unwrap();
-   let start=std::time::Instant::now();
-   let udp=matches!(n.kind.as_str(),"tsubasa"|"hysteria2");
-   let ok=tokio::time::timeout(Duration::from_secs(3),async{
-    if udp{n.dial("example.com",443).await.is_ok()}else{tokio::net::TcpStream::connect(&n.server).await.is_ok()}
-   }).await.unwrap_or(false);
-   (i,json!({"name":n.name,"server":n.server,"transport":n.kind,"ok":ok,"rtt_ms":if ok{start.elapsed().as_millis().max(1)}else{0}}))
-  });
+        tasks.spawn(async move {
+            let _permit = permits.acquire().await.unwrap();
+            let mut item = measure(&n).await;
+            item["server"] = json!(n.server);
+            if item["ok"] == false {
+                item["rtt_ms"] = json!(0);
+            }
+            (i, item)
+        });
     }
     while let Some(Ok((i, v))) = tasks.join_next().await {
         out[i] = v
@@ -101,6 +138,14 @@ async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
 }
 fn refreshed_active(state: &State, nodes: &[Arc<Node>]) -> String {
     if let Some(current) = state.current() {
+        let mut matching = nodes
+            .iter()
+            .filter(|n| n.connection_id == current.connection_id);
+        if let Some(node) = matching.next()
+            && matching.next().is_none()
+        {
+            return node.name.clone();
+        }
         let same_source = |n: &&Arc<Node>| n.source_name == current.source_name;
         if let Some(node) = nodes
             .iter()
@@ -167,6 +212,7 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
         .route("/healthz", get(|| async { "ok" }))
         .route("/config/fields", get(fields))
         .route("/nodes", get(list))
+        .route("/probe", get(probe))
         .route("/switch", post(switch))
         .route("/subscription", get(subscription).post(reload))
         .route(
@@ -253,6 +299,14 @@ mod tests {
         assert_eq!(state.current().unwrap().server, "127.0.0.1:15200");
         assert_eq!(refreshed_active(&state, &reversed), reversed[0].name);
         assert!(state.subscription.is_empty());
+        drop(state);
+        let a = "tsubasa://alpha@127.0.0.1:15200#shared".to_owned();
+        let b = "tsubasa://beta@127.0.0.1:15200#shared".to_owned();
+        let mut state = app.state.write().await;
+        state.nodes = nodes::parse(&[a.clone(), b.clone()]).unwrap();
+        state.active = state.nodes[1].name.clone();
+        let reordered = nodes::parse(&[b, a]).unwrap();
+        assert_eq!(refreshed_active(&state, &reordered), reordered[0].name);
         assert!(state.updated.is_empty());
     }
 }

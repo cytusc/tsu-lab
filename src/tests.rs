@@ -5,6 +5,18 @@ use base64::{
 };
 use serde_json::json;
 #[tokio::test]
+async fn managed_aliases_are_checked_and_preserved() {
+    let entries = vec![
+        "tsubasa://fixture@127.0.0.1:1234#A".to_owned(),
+        "trojan://fixture@127.0.0.1:443#A".to_owned(),
+    ];
+    let aliases = vec!["A".to_owned(), "A [trojan 127.0.0.1:443]".to_owned()];
+    let loaded = crate::nodes::managed(&entries, &aliases).unwrap();
+    assert_eq!(loaded[1].name, aliases[1]);
+    assert!(crate::nodes::managed(&entries, &["A".into(), "A".into()]).is_err());
+}
+
+#[tokio::test]
 async fn five_outbounds() {
     let id = "00112233-4455-4677-8899-aabbccddeeff";
     let ws = json!({"ps":"web","add":"example.org","port":"443","net":"ws","tls":"tls","id":id,"aid":"0","scy":"auto","alpn":"http/1.1","path":"/socket","host":"example.org","sni":"example.org"});
