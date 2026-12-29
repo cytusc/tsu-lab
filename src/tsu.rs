@@ -1,6 +1,9 @@
-//! Tsubasa v2 client. Negotiate only the baseline reliable-stream capability.
+//! Tsubasa v2 client. Negotiates reliable streams and datagram targets.
 //! Each connection owns one UDP session, one path and stream 1.
 use crate::nodes::Stream;
+const CAP_STREAM: u64 = 1 << 3;
+const CAP_DATAGRAM: u64 = 1 << 4;
+const MAX_DATAGRAM: usize = 1350;
 use aes_gcm::{
     Aes256Gcm, KeyInit,
     aead::{Aead, AeadInPlace, Payload},
@@ -56,15 +59,7 @@ impl Client {
             psk: OnceCell::new(),
         }
     }
-    pub async fn dial(&self, host: &str, port: u16) -> Result<Stream, &'static str> {
-        let addr = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        if addr.len() > 255 {
-            return Err("destination too long");
-        }
+    async fn connect(&self) -> Result<Session, &'static str> {
         let psk = self
             .psk
             .get_or_try_init(|| async {
@@ -88,9 +83,20 @@ impl Client {
                 .map_err(|_| "derivation failed")?
             })
             .await?;
-        let mut session = Session::connect(&self.addr, psk)
+        Session::connect(&self.addr, psk)
             .await
-            .map_err(|_| "handshake failed")?;
+            .map_err(|_| "handshake failed")
+    }
+    pub async fn dial(&self, host: &str, port: u16) -> Result<Stream, &'static str> {
+        let mut session = self.connect().await?;
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if addr.len() > 255 {
+            return Err("destination too long");
+        }
         let mut open = vec![1, 0, 14];
         put(&mut open, RECEIVE_WINDOW);
         // Go's Stream.sendLimit reserves three quarters of connection credit for peers.
@@ -110,6 +116,78 @@ impl Client {
             read_eof: false,
             write_shutdown: false,
         }))
+    }
+
+    pub async fn dial_udp(&self, host: &str, port: u16) -> Result<DatagramStream, &'static str> {
+        let mut session = self.connect().await?;
+        if !session.datagram {
+            return Err("node does not support UDP targets");
+        }
+        let target = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let addr = format!("udp:{target}");
+        if addr.len() > 255 {
+            return Err("destination too long");
+        }
+        let mut open = vec![1, 0, 14];
+        put(&mut open, RECEIVE_WINDOW);
+        put(&mut open, 4 * RECEIVE_WINDOW);
+        open.extend([5, 1, addr.len() as u8]);
+        open.extend(addr.as_bytes());
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(64);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel(64);
+        let task = tokio::spawn(async move {
+            if let Err(error) = session.datagram_loop(open, out_rx, in_tx).await {
+                eprintln!("Tsubasa datagram stopped: {}", error.kind());
+            }
+        });
+        Ok(DatagramStream {
+            out: out_tx,
+            inc: in_rx,
+            task: task.abort_handle(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct DatagramSender {
+    out: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+impl DatagramSender {
+    pub async fn send(&self, data: &[u8]) -> io::Result<()> {
+        if data.len() > MAX_DATAGRAM {
+            return Ok(());
+        }
+        self.out
+            .send(data.to_vec())
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "datagram flow closed"))
+    }
+}
+pub struct DatagramStream {
+    out: tokio::sync::mpsc::Sender<Vec<u8>>,
+    inc: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    task: tokio::task::AbortHandle,
+}
+impl DatagramStream {
+    pub fn sender(&self) -> DatagramSender {
+        DatagramSender {
+            out: self.out.clone(),
+        }
+    }
+    pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
+        self.inc
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, "datagram flow closed"))
+    }
+}
+impl Drop for DatagramStream {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -222,6 +300,7 @@ struct Session {
     arrivals: Arrival,
     start: Instant,
     send_buffer: Vec<u8>,
+    datagram: bool,
 }
 impl Session {
     async fn connect(addr: &str, psk: &[u8; 32]) -> io::Result<Self> {
@@ -247,7 +326,7 @@ impl Session {
             OsRng.fill_bytes(&mut n);
             let mut pt = [0; 64];
             pt[..8].copy_from_slice(&clock().to_be_bytes());
-            pt[8..15].copy_from_slice(&[1, 2, 2, 2, 2, 8, 8]);
+            pt[8..15].copy_from_slice(&[1, 2, 2, 2, 2, 8, (CAP_STREAM | CAP_DATAGRAM) as u8]);
             let ct = hs(pk.as_bytes())
                 .encrypt(
                     (&n).into(),
@@ -283,18 +362,23 @@ impl Session {
                 return Err(invalid());
             }
             let mut fields = &plain[12..];
-            let (mut version, mut streams) = (false, false);
+            let (mut version, mut caps) = (false, 0u64);
             while fields.len() >= 2 && fields[0] != 0 {
                 let len = fields[1] as usize;
                 let val = fields.get(2..2 + len).ok_or_else(invalid)?;
                 match fields[0] {
                     1 => version = val == [2],
-                    2 => streams = val.first().is_some_and(|c| c & 8 != 0),
+                    2 => {
+                        let mut bytes = [0u8; 8];
+                        let n = val.len().min(8);
+                        bytes[..n].copy_from_slice(&val[..n]);
+                        caps = u64::from_le_bytes(bytes);
+                    }
                     _ => {}
                 }
                 fields = &fields[2 + len..];
             }
-            if !version || !streams {
+            if !version || caps & CAP_STREAM == 0 {
                 return Err(invalid());
             }
             let shared = sk.diffie_hellman(&peer);
@@ -312,6 +396,7 @@ impl Session {
                 send_key: key(&prk, b"tsubasa key c2s v0|", &ctx),
                 recv_key: key(&prk, b"tsubasa key s2c v0|", &ctx),
                 send_buffer: Vec::with_capacity(1452),
+                datagram: caps & CAP_DATAGRAM != 0,
             });
         }
         Err(ErrorKind::TimedOut.into())
@@ -602,6 +687,142 @@ impl Session {
             }
         }
     }
+    async fn datagram_loop(
+        &mut self,
+        open: Vec<u8>,
+        mut out: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        inc: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        self.send(&open).await?;
+        let mut pn = 1u64;
+        let mut buf = vec![0u8; 65535];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut largest = 0u64;
+        loop {
+            tokio::select! {
+                biased;
+                result = self.socket.recv(&mut buf) => {
+                    let size = result?;
+                    let Some((raw, frame)) = self.open(&buf[..size]) else { continue; };
+                    let mut p = &raw[frame];
+                    // Reports go ahead of the packet's own content.
+                    if p.first() == Some(&0) {
+                        p = &p[1..];
+                        let len = uv(&mut p)?;
+                        take(&mut p, len)?;
+                    }
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let seq = uv(&mut p)?;
+                    let _below = uv(&mut p)?;
+                    let fresh = seen.insert(seq);
+                    largest = largest.max(seq);
+                    let mut delivered = Vec::new();
+                    let mut reset = false;
+                    let result: io::Result<()> = (|| {
+                        while !p.is_empty() {
+                            match take(&mut p, 1)?[0] {
+                                1 => {
+                                    take(&mut p, 1)?;
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                    let len = uv(&mut p)?;
+                                    take(&mut p, len)?;
+                                }
+                                3 => {
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                }
+                                4 => {
+                                    let id = uv(&mut p)?;
+                                    take(&mut p, 1)?;
+                                    if id == 1 {
+                                        reset = true;
+                                        break;
+                                    }
+                                }
+                                5 => {
+                                    uv(&mut p)?;
+                                    let len = take(&mut p, 1)?[0] as u64;
+                                    take(&mut p, len)?;
+                                }
+                                6 => {}
+                                7 | 17 | 20 => {
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                    take(&mut p, 4)?;
+                                    let len = uv(&mut p)?;
+                                    take(&mut p, len)?;
+                                }
+                                9 => {
+                                    for _ in 0..3 {
+                                        uv(&mut p)?;
+                                    }
+                                }
+                                10 => {
+                                    let id = uv(&mut p)?;
+                                    let len = uv(&mut p)?;
+                                    let data = take(&mut p, len)?;
+                                    if id == 1 && fresh {
+                                        delivered.push(data.to_vec());
+                                    }
+                                }
+                                11 | 16 => {
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                }
+                                14 => {
+                                    uv(&mut p)?;
+                                    uv(&mut p)?;
+                                }
+                                // Last stream/repair frames run to the end of the packet.
+                                24..=31 => break,
+                                _ => break,
+                            }
+                        }
+                        Ok(())
+                    })();
+                    let _ = result;
+                    if seen.len() > 4096 {
+                        let cutoff = largest.saturating_sub(2048);
+                        while seen.first().is_some_and(|seq| *seq < cutoff) {
+                            seen.pop_first();
+                        }
+                    }
+                    for datagram in delivered {
+                        let _ = inc.try_send(datagram);
+                    }
+                    if reset {
+                        return Ok(());
+                    }
+                    let mut report = vec![13];
+                    put(&mut report, largest);
+                    put(&mut report, 0);
+                    put(&mut report, 0);
+                    report.push(0);
+                    let mut ack = Vec::new();
+                    ack.push(0);
+                    put(&mut ack, report.len() as u64);
+                    ack.extend(report);
+                    self.send(&ack).await?;
+                }
+                item = out.recv(), if pn < u64::MAX => {
+                    let Some(data) = item else { return Ok(()); };
+                    pn += 1;
+                    let mut packet = Vec::with_capacity(data.len() + 16);
+                    put(&mut packet, pn);
+                    put(&mut packet, 0);
+                    packet.push(10);
+                    put(&mut packet, 1);
+                    put(&mut packet, data.len() as u64);
+                    packet.extend_from_slice(&data);
+                    self.send(&packet).await?;
+                }
+            }
+        }
+    }
 }
 pub(crate) fn take<'a>(p: &mut &'a [u8], n: u64) -> io::Result<&'a [u8]> {
     let (a, b) = p
@@ -675,6 +896,7 @@ mod tests {
             arrivals: Arrival::default(),
             start: Instant::now(),
             send_buffer: Vec::new(),
+            datagram: true,
         }
     }
 

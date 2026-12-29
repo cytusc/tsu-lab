@@ -78,38 +78,43 @@ pub struct Plan {
     pub name: String,
     prefixes: String,
     peers: String,
+    tun_ip: Ipv4Addr,
+    tun_prefix: u8,
+    gateway: Ipv4Addr,
+    tun_subnet: String,
+    ipv6: &'static str,
 }
 impl Plan {
-    pub fn new(name: &str, state: &State, doc: &toml_edit::DocumentMut) -> Result<Self> {
-        if !cfg!(windows) || std::env::var("TSULAB_ISOLATED_TUN").as_deref() != Ok("1") {
-            return Err("managed TUN requires isolated Windows validation environment");
-        }
+    pub fn new(
+        name: &str,
+        state: &State,
+        doc: &toml_edit::DocumentMut,
+        policy: &crate::policy::Policy,
+    ) -> Result<Self> {
         verify_wintun()?;
-        if !state.current().is_some_and(|n| n.udp().is_some()) {
+        if !state.current().is_some_and(|n| n.udp_capable()) {
             return Err("selected outbound does not support UDP");
         }
         let name = if name.is_empty() { "TsuLab" } else { name };
         if name.encode_utf16().count() > 128 || name.chars().any(char::is_control) {
             return Err("invalid TUN name");
         }
+        let tun = policy
+            .tun_addr
+            .unwrap_or_else(crate::policy::TunAddr::default_managed);
         let mut peers = Vec::new();
-        let mut skip = Vec::new();
+        let mut skip: Vec<(u32, u32)> = policy.direct_ranges().to_vec();
         if let Some(direct) = doc.get("managed-direct") {
             for item in direct.as_array().ok_or("invalid direct list")? {
                 skip.push(range(item.as_str().ok_or("invalid direct entry")?)?);
             }
         }
-        for node in &state.nodes {
-            let addr = node
-                .server
-                .parse::<SocketAddrV4>()
-                .map_err(|_| "managed TUN requires IPv4 endpoints")?;
-            peers.push(addr.ip().to_string());
-            let ip = u32::from(*addr.ip());
-            if (0x0a000000..=0x0a0000ff).contains(&ip) {
-                return Err("node overlaps TUN subnet");
+        if policy.domestic && policy.names_auto {
+            for server in crate::policy::DOMESTIC_DNS {
+                let ip = u32::from(server);
+                skip.push((ip, ip));
             }
-            skip.push((ip, ip));
+            peers.extend(crate::policy::DOMESTIC_DNS.iter().map(|s| s.to_string()));
         }
         if skip
             .iter()
@@ -117,6 +122,21 @@ impl Plan {
         {
             return Err("direct route or endpoint overlaps virtual network");
         }
+        for node in &state.nodes {
+            let addr = node
+                .server
+                .parse::<SocketAddrV4>()
+                .map_err(|_| "managed TUN requires IPv4 endpoints")?;
+            if tun.contains(*addr.ip()) {
+                return Err("node overlaps TUN subnet");
+            }
+            peers.push(addr.ip().to_string());
+            let ip = u32::from(*addr.ip());
+            skip.push((ip, ip));
+        }
+        // A configured DNS resolver is only queried through the tunnel or the
+        // virtual DNS; never exclude it from the TUN routes.
+        let _ = policy.dns();
         let mut prefixes = Vec::new();
         split(0, 0, &skip, &mut prefixes);
         let prefixes = prefixes.join(",");
@@ -127,6 +147,11 @@ impl Plan {
             name: name.into(),
             prefixes,
             peers: peers.join(","),
+            tun_ip: tun.ip,
+            tun_prefix: tun.prefix,
+            gateway: tun.gateway,
+            tun_subnet: tun.subnet(),
+            ipv6: if policy.ipv6_block { "block" } else { "direct" },
         })
     }
     pub async fn released() -> Result<()> {
@@ -134,6 +159,11 @@ impl Plan {
             name: String::new(),
             prefixes: String::new(),
             peers: String::new(),
+            tun_ip: Ipv4Addr::UNSPECIFIED,
+            tun_prefix: 0,
+            gateway: Ipv4Addr::UNSPECIFIED,
+            tun_subnet: String::new(),
+            ipv6: "",
         }
         .apply("released")
         .await
@@ -155,6 +185,11 @@ impl Plan {
         .env("TSULAB_STAGE", stage)
         .env("TSULAB_PREFIXES", &self.prefixes)
         .env("TSULAB_PEERS", &self.peers)
+        .env("TSULAB_TUN_IP", self.tun_ip.to_string())
+        .env("TSULAB_TUN_PREFIX", self.tun_prefix.to_string())
+        .env("TSULAB_GATEWAY", self.gateway.to_string())
+        .env("TSULAB_TUN_SUBNET", &self.tun_subnet)
+        .env("TSULAB_IPV6", self.ipv6)
         .kill_on_drop(true)
         .stderr(std::process::Stdio::null());
         cmd
@@ -201,24 +236,26 @@ impl Plan {
             )?;
             return Err("network setup exited before readiness");
         }
-        if line.trim() != "ready" {
+        let Some(egress) = crate::direct::Egress::parse_ready(line.trim()) else {
             return Err("invalid network readiness response");
-        }
-        Network::attach(script)
+        };
+        Network::attach(script, egress)
     }
 }
 
 pub struct Network {
     child: tokio::process::Child,
     permit: Option<tokio::process::ChildStdin>,
+    pub egress: crate::direct::Egress,
 }
 impl Network {
-    fn attach(mut child: tokio::process::Child) -> Result<Self> {
+    fn attach(mut child: tokio::process::Child, egress: crate::direct::Egress) -> Result<Self> {
         // Child::wait closes stdin on its first poll. Keep the lifetime pipe separate.
         let permit = child.stdin.take().ok_or("missing network lifetime pipe")?;
         Ok(Self {
             child,
             permit: Some(permit),
+            egress,
         })
     }
     pub async fn exited(&mut self) -> Result<()> {
@@ -252,7 +289,12 @@ async fn managed_network_monitor_keeps_pipe_open() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut network = Network::attach(child).unwrap();
+    let egress = crate::direct::Egress {
+        if_index: 7,
+        local_ip: Ipv4Addr::new(192, 168, 1, 20),
+        gateway: Ipv4Addr::new(192, 168, 1, 1),
+    };
+    let mut network = Network::attach(child, egress).unwrap();
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(2), network.exited())
             .await
@@ -288,7 +330,8 @@ async fn managed_pin_and_udp_capability() {
         std::sync::Arc::get_mut(node).unwrap().pin().await.unwrap();
         assert_eq!(node.server, "127.0.0.1:443");
     }
-    assert!(nodes[0].udp().is_some());
+    assert!(nodes[0].udp_capable());
+    assert!(nodes[1].udp_capable());
     assert!(nodes[1].udp().is_none());
 }
 

@@ -40,15 +40,21 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
             "bytes_up":a.up.load(Relaxed),"bytes_down":a.down.load(Relaxed),
             "active_connections":connections.len(),"total_connections":a.total_connections.load(Relaxed),
         },
-        "udp_targets":s.current().is_some_and(|n| n.udp().is_some()),
+        "udp_targets":s.current().is_some_and(|n| n.udp_capable()),
         "tun":a.tun,
         "protocol":s.current().map(|n|n.kind.clone()),
     }))
 }
 async fn fields(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
+    let lanes = a
+        .policy
+        .as_ref()
+        .map(|p| p.lanes().clone())
+        .unwrap_or_default();
+    let names_enabled = a.policy.as_ref().is_some_and(|p| p.names_enabled);
     Json(
-        json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":{},"names_enabled":false}),
+        json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":lanes,"names_enabled":names_enabled}),
     )
 }
 async fn measure(n: &Node) -> Value {
@@ -121,7 +127,7 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
     if !s.nodes.iter().any(|n| n.name == *name) {
         return Code::NOT_FOUND;
     }
-    if a.tun && s.nodes.iter().any(|n| n.name == *name && n.udp().is_none()) {
+    if a.tun && s.nodes.iter().any(|n| n.name == *name && !n.udp_capable()) {
         return Code::NOT_IMPLEMENTED;
     }
     s.active = name.clone();
@@ -264,6 +270,8 @@ mod tests {
         let original = nodes::parse(&[first.clone(), second.clone()]).unwrap();
         let reversed = nodes::parse(&[second, first]).unwrap();
         let app = Arc::new(Kernel {
+            policy: None,
+            egress: Default::default(),
             connections: Default::default(),
             total_connections: 0.into(),
             refreshing: Default::default(),

@@ -1,8 +1,10 @@
 mod control;
+mod direct;
 mod fec;
 mod inbound;
 mod managed;
 mod nodes;
+mod policy;
 #[cfg(test)]
 mod tests;
 mod tsu;
@@ -18,7 +20,14 @@ use tokio::{net::TcpListener, sync::RwLock};
 use toml_edit::DocumentMut;
 type Result<T> = std::result::Result<T, &'static str>;
 type App = Arc<Kernel>;
+enum RouteDecision {
+    Direct,
+    Block,
+    Node { node: Arc<Node>, host: String },
+}
 struct Kernel {
+    policy: Option<Arc<policy::Policy>>,
+    egress: std::sync::RwLock<Option<direct::Egress>>,
     connections:
         std::sync::Mutex<std::collections::HashMap<SocketAddr, (Arc<Node>, serde_json::Value)>>,
     total_connections: AtomicU64,
@@ -44,6 +53,60 @@ impl State {
         self.nodes.iter().find(|n| n.name == self.active).cloned()
     }
 }
+impl Kernel {
+    async fn route(&self, host: &str, _port: u16) -> RouteDecision {
+        let active = self.state.read().await.current();
+        let Some(policy) = self.policy.clone() else {
+            return match active {
+                Some(node) => RouteDecision::Node {
+                    node,
+                    host: host.to_owned(),
+                },
+                None => RouteDecision::Block,
+            };
+        };
+        match policy.decide(host).await {
+            policy::Way::Direct => RouteDecision::Direct,
+            policy::Way::Block => RouteDecision::Block,
+            policy::Way::Proxy => match active {
+                Some(node) => RouteDecision::Node {
+                    host: resolve_tunnel(&policy, &node, host).await,
+                    node,
+                },
+                None => RouteDecision::Block,
+            },
+            policy::Way::Lane(lane) => {
+                let state = self.state.read().await;
+                let node = policy
+                    .lanes()
+                    .get(&lane)
+                    .and_then(|name| state.nodes.iter().find(|n| n.name == *name).cloned());
+                drop(state);
+                match node {
+                    Some(node) => RouteDecision::Node {
+                        host: resolve_tunnel(&policy, &node, host).await,
+                        node,
+                    },
+                    None => RouteDecision::Block,
+                }
+            }
+        }
+    }
+}
+
+async fn resolve_tunnel(policy: &policy::Policy, node: &Arc<Node>, host: &str) -> String {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_owned();
+    }
+    match policy.resolve_tunnel(node, host).await {
+        Some(ips) => match ips.first() {
+            Some(ip) => ip.to_string(),
+            None => host.to_owned(),
+        },
+        None => host.to_owned(),
+    }
+}
+
 fn subscription_url(address: &str) -> Result<url::Url> {
     let url = url::Url::parse(address).map_err(|_| "invalid subscription URL")?;
     if url.scheme() != "https"
@@ -233,6 +296,21 @@ async fn launch() -> Result<()> {
     if state.current().is_none() {
         return Err("unknown active node");
     }
+    let config_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let list_dir = if config_dir.join("fetched").is_dir() {
+        config_dir.clone()
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .filter(|p| p.join("fetched").is_dir())
+            .unwrap_or(config_dir)
+    };
+    let policy = Arc::new(policy::Policy::load(&doc, &state.nodes, &list_dir)?);
     if tun && !check {
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             for node in &mut state.nodes {
@@ -252,7 +330,7 @@ async fn launch() -> Result<()> {
         }
     }
     let plan = if managed && !check {
-        let plan = managed::Plan::new(tun_name, &state, &doc)?;
+        let plan = managed::Plan::new(tun_name, &state, &doc, &policy)?;
         plan.apply(if preflight { "check" } else { "create" })
             .await?;
         if preflight {
@@ -278,6 +356,8 @@ async fn launch() -> Result<()> {
         .map_err(|_| "control bind failed")?;
     let stop = tun2proxy::CancellationToken::new();
     let app = Arc::new(Kernel {
+        policy: Some(policy.clone()),
+        egress: Default::default(),
         connections: Default::default(),
         total_connections: 0.into(),
         refreshing: Default::default(),
@@ -301,6 +381,11 @@ async fn launch() -> Result<()> {
                     .map_err(|_| "bad proxy")?,
             )
             .dns(tun2proxy::ArgDns::Virtual);
+        options.dns_addr = policy
+            .dns()
+            .first()
+            .map(|ip| std::net::IpAddr::V4(*ip))
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)));
         if let Some(plan) = &plan {
             options.tun(plan.name.clone());
         } else if !tun_name.is_empty() {
@@ -325,9 +410,19 @@ async fn launch() -> Result<()> {
     } else {
         None
     };
-    let mut network = if let Some(plan) = &plan {
-        match plan.start().await {
-            Ok(network) => Some(network),
+    let mut network = if let (Some(plan), Some(task)) = (&plan, adapter.as_mut()) {
+        let setup = tokio::select! {
+            result = plan.start() => result,
+            _ = task => {
+                adapter = None;
+                Err("adapter stopped before network readiness")
+            }
+        };
+        match setup {
+            Ok(network) => {
+                *app.egress.write().unwrap() = Some(network.egress);
+                Some(network)
+            }
             Err(error) => {
                 adapter_stop.cancel();
                 if let Some(task) = adapter {

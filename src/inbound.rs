@@ -131,7 +131,11 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(8), request(&mut read, &mut write)).await??;
     let node = app.state.read().await.current();
     if command == Command::Associate {
-        let Some(proxy) = node.as_ref().and_then(|n| n.udp()) else {
+        let router = if app.policy.is_some() {
+            crate::udp::UdpRouter::App(app.clone())
+        } else if let Some(proxy) = node.as_ref().and_then(|n| n.udp()) {
+            crate::udp::UdpRouter::Native(proxy.clone())
+        } else {
             return write.write_all(&socks_reply(7)).await;
         };
         return crate::udp::associate(
@@ -140,18 +144,60 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
             local,
             &host,
             port,
-            proxy,
+            router,
             app.listen.ip(),
             &app.stop,
         )
         .await;
     }
     let http = command == Command::Http;
-    let opened = match node {
-        Some(node) => node.dial(&host, port).await.map(|stream| (stream, node)),
-        None => Err("no node"),
-    };
-    let (mut remote, node): (Stream, _) = match opened {
+    let opened: std::result::Result<(Stream, Option<Arc<crate::nodes::Node>>), String> =
+        match app.route(&host, port).await {
+            crate::RouteDecision::Block => {
+                let reply: &[u8] = if http {
+                    b"HTTP/1.1 403 Forbidden\r\n\r\n"
+                } else {
+                    &[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+                };
+                write.write_all(reply).await?;
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "blocked by policy",
+                ));
+            }
+            crate::RouteDecision::Direct => {
+                let egress = *app.egress.read().unwrap();
+                match (app.policy.clone(), egress) {
+                    (Some(policy), Some(egress)) => match policy.resolve_domestic(&host).await {
+                        Some(ips) => {
+                            let mut stream = None;
+                            let mut last = String::from("no address");
+                            for ip in ips {
+                                match crate::direct::tcp(egress, ip, port).await {
+                                    Ok(s) => {
+                                        stream = Some(s);
+                                        break;
+                                    }
+                                    Err(error) => last = error.to_string(),
+                                }
+                            }
+                            match stream {
+                                Some(s) => Ok((Box::new(s) as Stream, None)),
+                                None => Err(last),
+                            }
+                        }
+                        None => Err("domestic resolution failed".into()),
+                    },
+                    _ => Err("direct egress unavailable".into()),
+                }
+            }
+            crate::RouteDecision::Node { node, host } => node
+                .dial(&host, port)
+                .await
+                .map(|stream| (stream, Some(node)))
+                .map_err(|reason| reason.to_owned()),
+        };
+    let (mut remote, node) = match opened {
         Ok(pair) => pair,
         Err(reason) => {
             let reply: &[u8] = if http {
@@ -174,10 +220,10 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     } else {
         format!("{host}:{port}")
     };
-    let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"app":"","pid":null,"exit":node.name});
-    {
+    if let Some(node) = &node {
+        let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"app":"","pid":null,"exit":node.name});
         let mut connections = app.connections.lock().unwrap();
-        connections.insert(local, (node, entry));
+        connections.insert(local, (node.clone(), entry));
         app.total_connections.fetch_add(1, Ordering::Relaxed);
     }
     struct Entry(App, std::net::SocketAddr);

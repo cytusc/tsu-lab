@@ -1,3 +1,4 @@
+use crate::{Kernel, RouteDecision, direct};
 use meow_common::{Network, adapter::Proxy, conn::ProxyPacketConn, metadata::Metadata};
 use std::{
     collections::HashMap,
@@ -20,6 +21,12 @@ impl Drop for Packet {
     fn drop(&mut self) {
         let _ = self.0.close();
     }
+}
+
+#[derive(Clone)]
+pub enum UdpRouter {
+    Native(Arc<dyn Proxy>),
+    App(Arc<Kernel>),
 }
 
 fn address(addr: SocketAddr) -> Vec<u8> {
@@ -70,7 +77,17 @@ fn decode(data: &[u8]) -> Option<(Metadata, usize)> {
     (m.dst_port != 0).then_some((m, end + 2))
 }
 
-async fn flow(
+fn host_of(m: &Metadata) -> String {
+    if !m.host.is_empty() {
+        m.host.to_string()
+    } else {
+        m.dst_ip
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "0.0.0.0".into())
+    }
+}
+
+async fn flow_native(
     proxy: Arc<dyn Proxy>,
     m: Metadata,
     header: Vec<u8>,
@@ -109,13 +126,110 @@ async fn flow(
     tokio::select! { _ = send => {}, _ = receive => {}, _ = conn.0.controller_closed() => {} }
 }
 
+async fn flow_app(
+    app: Arc<Kernel>,
+    m: Metadata,
+    header: Vec<u8>,
+    socket: Arc<UdpSocket>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
+    let host = host_of(&m);
+    let decision = app.route(&host, m.dst_port).await;
+    let (node, target) = match decision {
+        RouteDecision::Block => return,
+        RouteDecision::Direct => {
+            let Some(policy) = app.policy.clone() else {
+                return;
+            };
+            let Some(ips) = policy.resolve_domestic(&host).await else {
+                return;
+            };
+            let Some(ip) = ips.first().copied() else {
+                return;
+            };
+            let Some(egress) = *app.egress.read().unwrap() else {
+                return;
+            };
+            let Ok(sock) = direct::udp(egress, ip, m.dst_port).await else {
+                eprintln!("direct UDP connection failed");
+                return;
+            };
+            let mut buf = vec![0; 65535];
+            let send = async {
+                while let Ok(Some(payload)) = timeout(IDLE, rx.recv()).await {
+                    if sock.send(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let receive = async {
+                while let Ok(n) = sock.recv(&mut buf).await {
+                    let mut out = header.clone();
+                    out.extend_from_slice(&buf[..n]);
+                    if socket.send(&out).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! { _ = send => {}, _ = receive => {} }
+            return;
+        }
+        RouteDecision::Node { node, host } => (node, host),
+    };
+    match node.dial_udp(&target, m.dst_port).await {
+        Ok(crate::nodes::UdpTarget::Native(proxy)) => {
+            flow_native(proxy, m, header, socket, rx).await
+        }
+        Ok(crate::nodes::UdpTarget::Tsu(mut flow)) => {
+            let sender = flow.sender();
+            let send = async move {
+                while let Ok(Some(payload)) = timeout(IDLE, rx.recv()).await {
+                    if sender.send(&payload).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let receive = async {
+                loop {
+                    match flow.recv().await {
+                        Ok(data) => {
+                            let mut out = header.clone();
+                            out.extend_from_slice(&data);
+                            if socket.send(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+            tokio::select! { _ = send => {}, _ = receive => {} }
+            eprintln!("Tsubasa UDP flow stopped");
+        }
+        Err(reason) => eprintln!("UDP outbound rejected: {reason}"),
+    }
+}
+
+async fn route_flow(
+    router: UdpRouter,
+    m: Metadata,
+    header: Vec<u8>,
+    socket: Arc<UdpSocket>,
+    rx: mpsc::Receiver<Vec<u8>>,
+) {
+    match router {
+        UdpRouter::Native(proxy) => flow_native(proxy, m, header, socket, rx).await,
+        UdpRouter::App(app) => flow_app(app, m, header, socket, rx).await,
+    }
+}
+
 pub async fn associate(
     read: &mut (impl AsyncReadExt + Unpin),
     write: &mut (impl AsyncWriteExt + Unpin),
     peer: SocketAddr,
     host: &str,
     port: u16,
-    proxy: &Arc<dyn Proxy>,
+    router: UdpRouter,
     listen: IpAddr,
     stop: &tun2proxy::CancellationToken,
 ) -> io::Result<()> {
@@ -152,7 +266,7 @@ pub async fn associate(
                     if flows.len()>=32 {continue;}
                     let (tx,rx)=mpsc::channel(8);
                     flows.insert(key.to_vec(),tx);
-                    tasks.spawn(flow(proxy.clone(),m,key.to_vec(),socket.clone(),rx));
+                    tasks.spawn(route_flow(router.clone(),m,key.to_vec(),socket.clone(),rx));
                 }
                 let _ = flows[key].try_send(buf[end..n].to_vec());
             }
@@ -187,7 +301,7 @@ async fn managed_udp_loopback() {
                 peer,
                 "0.0.0.0",
                 0,
-                &proxy,
+                UdpRouter::Native(proxy),
                 peer.ip(),
                 &Default::default(),
             )

@@ -202,11 +202,34 @@ fn spec(link: &str) -> Result<Value> {
             v["sni"] = json!(get("sni"));
         }
         "tsubasa" => {
+            // look/sni/hop are accepted for config compatibility. The baseline
+            // server answers plain v2 clients in the same look they present,
+            // so the wire keeps the plain handshake while UDP targets use
+            // CapDatagram and the "udp:host:port" stream form.
             if !matches!(get("transport"), "" | "udp")
-                || !matches!(get("look"), "" | "none")
+                || !matches!(get("look"), "" | "none" | "quic")
                 || !get("obfs").is_empty()
+                || q.keys().any(|key| {
+                    !matches!(
+                        key.as_ref(),
+                        "transport" | "look" | "sni" | "hop" | "obfs" | "ip"
+                    )
+                })
             {
-                return Err("Tsubasa requires plain UDP");
+                return Err("unsupported Tsubasa options");
+            }
+            if get("look") == "quic" && get("sni").is_empty() {
+                return Err("QUIC look requires sni");
+            }
+            if !get("hop").is_empty() {
+                let (a, b) = get("hop").split_once('-').ok_or("invalid hop range")?;
+                let (a, b): (u16, u16) = (
+                    a.parse().map_err(|_| "invalid hop range")?,
+                    b.parse().map_err(|_| "invalid hop range")?,
+                );
+                if a == 0 || a > b {
+                    return Err("invalid hop range");
+                }
             }
             v["password"] = json!(id);
         }
@@ -284,7 +307,7 @@ pub fn inspect() -> Result<()> {
     let result: Vec<_> = entries
         .iter()
         .map(|entry| match managed_node(entry) {
-            Ok(node) => json!({"name":node.source_name,"server":node.server,"kind":node.kind,"udp":node.udp().is_some()}),
+            Ok(node) => json!({"name":node.source_name,"server":node.server,"kind":node.kind,"udp":node.udp_capable()}),
             Err(_) => Value::Null,
         })
         .collect();
@@ -480,6 +503,11 @@ fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Ve
     }
     Ok(nodes)
 }
+pub enum UdpTarget {
+    Native(Arc<dyn Proxy>),
+    Tsu(crate::tsu::DatagramStream),
+}
+
 impl Node {
     pub async fn pin(&mut self) -> Result<()> {
         let Some(mut v) = self.endpoint_spec.take() else {
@@ -516,6 +544,23 @@ impl Node {
             Engine::Native(p) if p.support_udp() => Some(p),
             _ => None,
         }
+    }
+    pub fn udp_capable(&self) -> bool {
+        match &self.engine {
+            Engine::Native(p) => p.support_udp(),
+            Engine::Tsu(_) => true,
+        }
+    }
+    pub async fn dial_udp(&self, host: &str, port: u16) -> Result<UdpTarget> {
+        tokio::time::timeout(Duration::from_secs(18), async {
+            match &self.engine {
+                Engine::Native(p) if p.support_udp() => Ok(UdpTarget::Native(p.clone())),
+                Engine::Tsu(c) => c.dial_udp(host, port).await.map(UdpTarget::Tsu),
+                _ => Err("node does not support UDP"),
+            }
+        })
+        .await
+        .map_err(|_| "dial timeout")?
     }
     pub async fn dial(&self, host: &str, port: u16) -> Result<Stream> {
         tokio::time::timeout(Duration::from_secs(18), async {
