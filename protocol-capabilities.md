@@ -46,8 +46,8 @@
 
 ## 缺口分类
 
-- A 类映射已补齐 VLESS WS、VMess TCP、Trojan TCP 与 AnyTLS TCP 链接，以及 YAML 带方括号 IPv6 和十进制字符串端口。Trojan 的 TLS 构造器只使用传输默认 ALPN，显式 ALPN 返回配置错误。
-- B 类修复包括非法地址状态、已写字节计数、提前取消、并发刷新、同名选择和离线检查。订阅集合按整体校验，部分无效时保留现有状态。
+- A 类映射已补齐 VLESS TCP/WS/gRPC（TLS、REALITY、Vision、`allowInsecure`）、VMess TCP/WS（TLS 或非 TLS）、Trojan TCP/WS、AnyTLS、Hysteria2 混淆/端口跳跃/指纹、SOCKS5 链接，以及 YAML 带方括号 IPv6 和十进制字符串端口。Trojan 的 TLS 构造器只使用传输默认 ALPN，显式 ALPN 返回配置错误。
+- B 类修复包括非法地址状态、已写字节计数、提前取消、并发刷新、同名选择和离线检查。订阅导入跳过不支持的条目并原子替换，至少保留一个有效节点；部分无效时保留现有状态。
 - C 类包括将依赖的 UDP 接口接入本地入口、数据报转发和节点选择。依赖的 `dial_udp` 与 `ProxyPacketConn` 属于数据报 API，现有 `Pipe`/双向泵只承载字节流。需要独立设计及授权。
 - D 类包括 Tsubasa 会话复用、发送端 FEC、多路径、短头、混合后量子协商及完整 TUN/TSUI 验收，见路线图。
 

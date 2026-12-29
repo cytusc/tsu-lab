@@ -149,11 +149,75 @@ async fn imports_existing_tls_transports_and_normalizes_ipv6_endpoints() {
         "[::1]:443"
     );
     assert!(parse_subscription("trojan://fixture@example.invalid:443?alpn=h2", false).is_err());
-    assert!(
-        parse_subscription(
-            "anytls://fixture@example.invalid:443?allowInsecure=1",
-            false
+    let node = parse_subscription(
+        "anytls://fixture@example.invalid:443?allowInsecure=1",
+        false,
+    )
+    .unwrap();
+    assert_eq!(node[0].kind, "anytls");
+}
+
+#[test]
+fn uri_mixed_subscription_filters_unsupported_entries() {
+    let id = "00112233-4455-4677-8899-aabbccddeeff";
+    let key = URL_SAFE_NO_PAD.encode([7; 32]);
+    let vmess_plain = STANDARD.encode(format!(
+        r#"{{"ps":"plain","add":"example.org","port":80,"id":"{id}","net":"tcp","tls":"","aid":"2"}}"#
+    ));
+    let socks = STANDARD.encode("user:pass");
+    let links = format!(
+        "vless://{id}@example.org:443?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.org&pbk={key}&sid=01&fp=chrome&encryption=none&packetEncoding=xudp#vision\n\
+         vless://{id}@example.org:443?security=tls&type=tcp&sni=example.org&alpn=h2,http/1.1#tcp\n\
+         vless://{id}@example.org:443?security=reality&type=ws&sni=example.org&pbk={key}&sid=02&fp=random&path=%2Fws&host=example.org#reality-ws\n\
+         vless://{id}@example.org:443?security=tls&type=grpc&mode=gun&mode=gun&serviceName=test&encryption=none&alpn=h2#grpc\n\
+         vmess://{vmess_plain}\n\
+         vmess://{}\n\
+         hy2://fixture@example.org:443?sni=example.org&obfs=salamander&obfs-password=obfs&mport=20000-30000&insecure=1#obfs\n\
+         trojan://fixture@example.org:443?sni=example.org&type=ws&host=example.org&path=%2Ftr&allowInsecure=1#trojan-ws\n\
+         anytls://fixture@example.org:443?sni=example.org&security=tls&type=tcp&packetEncoding=xudp&packet_encoding=xudp&allowInsecure=1&insecure=1&udp=true#anytls\n\
+         socks://{socks}@example.org:1080#socks\n\
+         trojan://fixture@example.org:443?type=grpc&serviceName=test#unsupported\n",
+        STANDARD.encode(
+            json!({"ps":"vm-ws","add":"example.org","port":"443","id":id,"net":"ws","tls":"","path":"/socket","host":"example.org"})
+                .to_string()
         )
-        .is_err()
     );
+    let nodes = parse_subscription(&links, false).unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.kind.as_str()).collect::<Vec<_>>(),
+        [
+            "vless",
+            "vless",
+            "vless",
+            "vless",
+            "vmess",
+            "vmess",
+            "hysteria2",
+            "trojan",
+            "anytls",
+            "socks5",
+        ]
+    );
+    assert_eq!(nodes.len(), 10);
+}
+
+#[test]
+fn duplicate_identical_query_parameters_are_accepted() {
+    let id = "00112233-4455-4677-8899-aabbccddeeff";
+    let uri = format!(
+        "vless://{id}@example.org:443?security=tls&type=ws&sni=example.org&mode=gun&mode=gun#ws"
+    );
+    assert_eq!(parse(&[uri]).unwrap()[0].kind, "vless");
+    let uri = format!(
+        "vless://{id}@example.org:443?security=tls&type=ws&sni=example.org&path=%2Fa&path=%2Fb#ws"
+    );
+    assert!(parse(&[uri]).is_err());
+}
+
+#[test]
+fn yaml_subscription_filters_unsupported_entries() {
+    let yaml = "proxies:\n  - {name: unsupported, type: direct}\n  - {name: ok, type: trojan, server: example.org, port: 443, password: fixture}\n";
+    let nodes = parse_subscription(yaml, false).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].kind, "trojan");
 }

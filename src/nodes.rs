@@ -57,35 +57,62 @@ pub fn links(body: &str) -> Result<Vec<String>> {
     }
     Ok(v)
 }
-fn spec(link: &str) -> Result<Value> {
+fn query_bool(value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        _ => Err("invalid boolean parameter"),
+    }
+}
+
+fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
     let (scheme, rest) = link.split_once("://").ok_or("missing scheme")?;
     if scheme == "vmess" {
         let v: Value = serde_json::from_str(&decoded(rest.split('#').next().unwrap_or_default())?)
             .map_err(|_| "invalid VMess")?;
         let f = |k: &str| v[k].as_str().unwrap_or("");
         let network = f("net");
+        let tls_mode = f("tls");
         if !matches!(network, "ws" | "tcp")
-            || f("tls") != "tls"
+            || !matches!(tls_mode, "" | "none" | "tls")
             || !matches!(f("type"), "" | "none")
-            || !matches!(f("aid"), "0" | "")
-            || v["aid"].as_u64().unwrap_or(0) != 0
         {
-            return Err("requires VMess AEAD TCP or WS with TLS");
+            return Err("requires VMess AEAD TCP or WS");
         }
+        let aid = match &v["aid"] {
+            Value::Null => 0,
+            Value::String(s) if s.is_empty() => 0,
+            Value::String(s) => s.parse::<u64>().map_err(|_| "invalid VMess")?,
+            Value::Number(n) => n.as_u64().ok_or("invalid VMess")?,
+            _ => return Err("invalid VMess"),
+        };
+        let insecure = match v.get("allowInsecure").or_else(|| v.get("skip-cert-verify")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(Value::String(value)) => query_bool(value)?,
+            Some(_) => return Err("invalid VMess"),
+        };
         let port = v["port"]
             .as_u64()
             .or_else(|| f("port").parse().ok())
             .filter(|p| (1..=65535).contains(p))
             .ok_or("bad port")?;
-        let mut cfg = json!({"type":"vmess","name":f("ps"),"server":f("add"),"port":port,"uuid":f("id"),"alterId":0,"cipher":if f("scy").is_empty(){"auto"}else{f("scy")},"network":network,"tls":true,"servername":f("sni")});
+        let tls = tls_mode == "tls";
+        let mut cfg = json!({"type":"vmess","name":f("ps"),"server":f("add"),"port":port,"uuid":f("id"),"alterId":aid,"cipher":if f("scy").is_empty(){"auto"}else{f("scy")},"network":network,"tls":tls,"servername":f("sni")});
         if network == "ws" {
-            cfg["ws-opts"] = json!({"path":f("path")});
+            let mut ws = serde_json::Map::new();
+            ws.insert("path".into(), json!(f("path")));
             if !f("host").is_empty() {
-                cfg["ws-opts"]["headers"] = json!({"Host":f("host")});
+                ws.insert("headers".into(), json!({"Host":f("host")}));
             }
+            normalize_mihomo_ws(&mut ws)?;
+            cfg["ws-opts"] = Value::Object(ws);
         }
         if !f("alpn").is_empty() {
             cfg["alpn"] = json!(f("alpn").split(',').collect::<Vec<_>>())
+        }
+        if tls && insecure && allow_insecure_node_tls {
+            cfg["skip-cert-verify"] = json!(true);
         }
         return Ok(cfg);
     }
@@ -101,18 +128,28 @@ fn spec(link: &str) -> Result<Value> {
     }
     let mut q = HashMap::new();
     for (key, value) in u.query_pairs() {
-        if q.insert(key, value).is_some() {
-            return Err("duplicate parameter");
+        let key = key.into_owned();
+        let value = value.into_owned();
+        if let Some(prev) = q.get(&key) {
+            if prev != &value {
+                return Err("conflicting parameter");
+            }
+        } else {
+            q.insert(key, value);
         }
     }
     if scheme != "ss"
         && u.password().is_some()
         && !matches!(
             scheme,
-            "tsubasa" | "hy2" | "hysteria2" | "trojan" | "anytls"
+            "tsubasa" | "hy2" | "hysteria2" | "trojan" | "anytls" | "socks" | "socks5"
         )
     {
         return Err("unexpected password");
+    }
+    let id = unquote(u.username())?;
+    if id.is_empty() {
+        return Err("missing identity");
     }
     let id = if scheme != "ss"
         && let Some(suffix) = u.password()
@@ -121,23 +158,37 @@ fn spec(link: &str) -> Result<Value> {
     } else {
         id
     };
-    let get = |k: &str| q.get(k).map(|s| s.as_ref()).unwrap_or("");
+    let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let insecure = query_bool(get("allowInsecure"))?
+        || query_bool(get("insecure"))?
+        || query_bool(get("allow_insecure"))?;
     let mut v = json!({"name":unquote(u.fragment().unwrap_or(""))?,"type":scheme,"server":host,"port":port});
     match scheme {
         "vless" => {
             let network = get("type");
+            let security = get("security");
             if !matches!(get("packetEncoding"), "" | "xudp")
-                || get("security") != "tls"
                 || !matches!(get("encryption"), "" | "none")
-                || !get("flow").is_empty()
+                || !matches!(security, "tls" | "reality")
             {
+                return Err("unsupported VLESS options");
+            }
+            let flow = get("flow");
+            if !matches!(flow, "" | "xtls-rprx-vision") || (!flow.is_empty() && network != "tcp") {
                 return Err("unsupported VLESS options");
             }
             v["uuid"] = json!(id);
             v["tls"] = json!(true);
-            v["servername"] = json!(get("sni"));
+            if !get("sni").is_empty() {
+                v["servername"] = json!(get("sni"));
+            }
             v["network"] = json!(network);
             match network {
+                "tcp" => {
+                    if !get("alpn").is_empty() {
+                        v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
+                    }
+                }
                 "grpc" if matches!(get("mode"), "" | "gun") && matches!(get("alpn"), "" | "h2") => {
                     v["grpc-opts"] = json!({"grpc-service-name":get("serviceName")});
                     v["alpn"] = json!(["h2"]);
@@ -154,17 +205,92 @@ fn spec(link: &str) -> Result<Value> {
                         v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
                     }
                 }
-                _ => return Err("requires VLESS gRPC gun or WS with TLS"),
+                _ => return Err("requires VLESS TCP, gRPC gun or WS"),
+            }
+            match security {
+                "tls" => {
+                    if insecure && allow_insecure_node_tls {
+                        v["skip-cert-verify"] = json!(true);
+                    }
+                }
+                "reality" => {
+                    if get("pbk").is_empty() || get("fp").is_empty() {
+                        return Err("unsupported VLESS options");
+                    }
+                    let mut reality = serde_json::Map::new();
+                    reality.insert("public-key".into(), json!(get("pbk")));
+                    if !get("sid").is_empty() {
+                        reality.insert("short-id".into(), json!(get("sid")));
+                    }
+                    v["reality-opts"] = Value::Object(reality);
+                }
+                _ => return Err("unsupported VLESS options"),
+            }
+            if !flow.is_empty() {
+                v["flow"] = json!(flow);
             }
             if !get("fp").is_empty() {
-                v["client-fingerprint"] = json!(get("fp"))
+                v["client-fingerprint"] = json!(get("fp"));
             }
         }
-        "trojan" | "anytls" => {
+        "trojan" => {
+            let network = get("type");
+            if !matches!(network, "" | "tcp" | "ws")
+                || !matches!(get("security"), "" | "tls")
+                || !get("alpn").is_empty()
+                || !get("fp").is_empty()
+                || q.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "type"
+                            | "security"
+                            | "sni"
+                            | "allowInsecure"
+                            | "insecure"
+                            | "host"
+                            | "path"
+                    )
+                })
+            {
+                return Err("requires TLS over TCP or WS with supported options");
+            }
+            v["password"] = json!(id);
+            if !get("sni").is_empty() {
+                v["sni"] = json!(get("sni"));
+            }
+            if network == "ws" {
+                v["network"] = json!("ws");
+                let mut ws = serde_json::Map::new();
+                ws.insert("path".into(), json!(get("path")));
+                if !get("host").is_empty() {
+                    ws.insert("headers".into(), json!({"Host":get("host")}));
+                }
+                normalize_mihomo_ws(&mut ws)?;
+                v["ws-opts"] = Value::Object(ws);
+            }
+            if insecure && allow_insecure_node_tls {
+                v["skip-cert-verify"] = json!(true);
+            }
+        }
+        "anytls" => {
             if !matches!(get("type"), "" | "tcp")
                 || !matches!(get("security"), "" | "tls")
-                || q.keys()
-                    .any(|key| !matches!(key.as_ref(), "type" | "security" | "sni" | "alpn"))
+                || !matches!(get("packetEncoding"), "" | "xudp")
+                || !matches!(get("packet_encoding"), "" | "xudp")
+                || q.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "type"
+                            | "security"
+                            | "sni"
+                            | "alpn"
+                            | "allowInsecure"
+                            | "insecure"
+                            | "packetEncoding"
+                            | "packet_encoding"
+                            | "udp"
+                    )
+                })
             {
                 return Err("requires TLS over TCP with supported options");
             }
@@ -173,11 +299,36 @@ fn spec(link: &str) -> Result<Value> {
                 v["sni"] = json!(get("sni"));
             }
             if !get("alpn").is_empty() {
-                if scheme == "trojan" {
-                    return Err("explicit Trojan ALPN unsupported");
-                }
                 v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
             }
+            if !get("udp").is_empty() {
+                v["udp"] = json!(query_bool(get("udp"))?);
+            }
+            if insecure && allow_insecure_node_tls {
+                v["skip-cert-verify"] = json!(true);
+            }
+        }
+        "socks" | "socks5" => {
+            if !q.is_empty() {
+                return Err("unsupported SOCKS options");
+            }
+            let (username, password) = if let Some(password) = u.password() {
+                (unquote(u.username())?, unquote(password)?)
+            } else {
+                let raw = unquote(u.username())?;
+                let decoded = decoded(&raw)?;
+                let (username, password) =
+                    decoded.split_once(':').ok_or("invalid SOCKS credentials")?;
+                (username.to_owned(), password.to_owned())
+            };
+            if username.is_empty() != password.is_empty() {
+                return Err("invalid SOCKS credentials");
+            }
+            if !username.is_empty() {
+                v["username"] = json!(username);
+                v["password"] = json!(password);
+            }
+            v["type"] = json!("socks5");
         }
         "ss" => {
             if !get("plugin").is_empty() {
@@ -194,12 +345,31 @@ fn spec(link: &str) -> Result<Value> {
             v["password"] = json!(pass);
         }
         "hy2" | "hysteria2" => {
-            if !get("obfs").is_empty() {
+            let obfs = get("obfs");
+            if !matches!(obfs, "" | "salamander" | "gecko") {
                 return Err("HY2 obfs unsupported");
+            }
+            if !obfs.is_empty() {
+                if get("obfs-password").is_empty() {
+                    return Err("HY2 obfs requires password");
+                }
+                v["obfs"] = json!(obfs);
+                v["obfs-password"] = json!(get("obfs-password"));
+            } else if !get("obfs-password").is_empty() {
+                return Err("HY2 obfs password requires obfs");
             }
             v["type"] = json!("hysteria2");
             v["password"] = json!(id);
             v["sni"] = json!(get("sni"));
+            if !get("mport").is_empty() {
+                v["ports"] = json!(get("mport"));
+            }
+            if !get("pinSHA256").is_empty() {
+                v["fingerprint"] = json!(get("pinSHA256"));
+            }
+            if insecure && allow_insecure_node_tls {
+                v["skip-cert-verify"] = json!(true);
+            }
         }
         "tsubasa" => {
             // look/sni/hop are accepted for config compatibility. The baseline
@@ -316,7 +486,7 @@ pub fn inspect() -> Result<()> {
 }
 
 pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
-    parse_specs(uris.iter().map(|line| spec(line)))
+    parse_specs(uris.iter().map(|line| spec(line, true)), false)
 }
 
 pub fn parse_subscription(body: &str, allow_insecure_node_tls: bool) -> Result<Vec<Arc<Node>>> {
@@ -326,26 +496,32 @@ pub fn parse_subscription(body: &str, allow_insecure_node_tls: bool) -> Result<V
             !scheme.is_empty() && scheme.bytes().all(|c| c.is_ascii_alphanumeric())
         })
     {
-        return parse(&uris);
+        return parse_specs(
+            uris.iter().map(|line| spec(line, allow_insecure_node_tls)),
+            true,
+        );
     }
 
     let proxies = meow_config::parse_raw_yaml(body)
         .map_err(|_| "invalid subscription YAML")?
         .proxies
         .ok_or("subscription YAML has no proxies")?;
-    parse_specs(proxies.into_iter().map(|mut proxy| {
-        match proxy.get("type").and_then(Value::as_str) {
-            Some("ss" | "vless" | "vmess" | "hysteria2" | "trojan" | "anytls") => {}
-            _ => return Err("unsupported subscription proxy type"),
-        }
-        if !allow_insecure_node_tls {
-            proxy.remove("skip-cert-verify");
-        }
-        if let Some(ws) = proxy.get_mut("ws-opts").and_then(Value::as_object_mut) {
-            normalize_mihomo_ws(ws)?;
-        }
-        Ok(Value::Object(proxy.into_iter().collect()))
-    }))
+    parse_specs(
+        proxies.into_iter().map(|mut proxy| {
+            match proxy.get("type").and_then(Value::as_str) {
+                Some("ss" | "vless" | "vmess" | "hysteria2" | "trojan" | "anytls" | "socks5") => {}
+                _ => return Err("unsupported subscription proxy type"),
+            }
+            if !allow_insecure_node_tls {
+                proxy.remove("skip-cert-verify");
+            }
+            if let Some(ws) = proxy.get_mut("ws-opts").and_then(Value::as_object_mut) {
+                normalize_mihomo_ws(ws)?;
+            }
+            Ok(Value::Object(proxy.into_iter().collect()))
+        }),
+        true,
+    )
 }
 
 fn normalize_mihomo_ws(ws: &mut serde_json::Map<String, Value>) -> Result<()> {
@@ -405,103 +581,116 @@ fn normalize_mihomo_ws(ws: &mut serde_json::Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn parse_specs(specs: impl ExactSizeIterator<Item = Result<Value>>) -> Result<Vec<Arc<Node>>> {
+fn parse_specs(
+    specs: impl ExactSizeIterator<Item = Result<Value>>,
+    skip_invalid: bool,
+) -> Result<Vec<Arc<Node>>> {
     if specs.len() == 0 || specs.len() > 512 {
         return Err("invalid node count");
     }
     let mut nodes = Vec::new();
+    let mut last_err = None;
     for (i, spec) in specs.enumerate() {
-        let mut v = spec?;
-        let field = |k: &str| v[k].as_str().unwrap_or("").to_owned();
-        let kind = field("type");
-        let host = field("server");
-        let host = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&host);
-        let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
-        let password = field("password");
-        let source_name = field("name");
-        let mut name = source_name.clone();
-        if host.is_empty()
-            || name.chars().any(char::is_control)
-            || host.chars().any(|c| {
-                c.is_control()
-                    || c.is_whitespace()
-                    || matches!(c, '[' | ']' | '/' | '\\' | '@' | '?' | '#')
-            })
-            || (host.contains(':') && !ipv6)
-            || (v["server"].as_str().is_some_and(|s| s.starts_with('[')) && !ipv6)
-        {
-            return Err("invalid name or host");
+        match spec.and_then(|v| parse_one(v, i, &nodes)) {
+            Ok(node) => nodes.push(Arc::new(node)),
+            Err(err) if skip_invalid => last_err = Some(err),
+            Err(err) => return Err(err),
         }
-        let port = match &v["port"] {
-            Value::String(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
-                s.parse::<u16>().ok()
-            }
-            value => value.as_u64().and_then(|n| u16::try_from(n).ok()),
-        }
-        .filter(|n| *n != 0)
-        .ok_or("bad port")?;
-        v["server"] = json!(host);
-        v["port"] = json!(port);
-        use sha2::{Digest, Sha256};
-        v.as_object_mut().ok_or("invalid node")?.remove("name");
-        let connection_id = Sha256::digest(v.to_string()).into();
-        if name.is_empty() {
-            name = format!("{kind}-{}", i + 1)
-        }
-        if nodes.iter().any(|n: &Arc<Node>| n.name == name) {
-            name = format!("{name} [{kind}-{}]", i + 1)
-        }
-        if nodes.iter().any(|n| n.name == name) {
-            return Err("duplicate name");
-        }
-        let server = if ipv6 {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let endpoint_spec = host.parse::<std::net::IpAddr>().is_err().then(|| v.clone());
-        let engine = if kind == "tsubasa" {
-            Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
-        } else {
-            if kind == "trojan"
-                && !v["alpn"].is_null()
-                && !v["alpn"].as_array().is_some_and(Vec::is_empty)
-            {
-                return Err("explicit Trojan ALPN unsupported");
-            }
-            if v.get("udp").is_none() && v["flow"] != "xtls-rprx-vision" {
-                v["udp"] = json!(true);
-            }
-            v["name"] = json!(name);
-            let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
-            Engine::Native(
-                meow_config::proxy_parser::parse_proxy(&m, false).map_err(|_| {
-                    match kind.as_str() {
-                        "ss" => "SS rejected",
-                        "vless" => "VLESS rejected",
-                        "vmess" => "VMess rejected",
-                        "hysteria2" => "HY2 rejected",
-                        "trojan" => "Trojan rejected",
-                        "anytls" => "AnyTLS rejected",
-                        _ => "proxy rejected",
-                    }
-                })?,
-            )
-        };
-        nodes.push(Arc::new(Node {
-            name,
-            source_name,
-            connection_id,
-            kind,
-            server,
-            engine,
-            endpoint_spec,
-        }));
+    }
+    if nodes.is_empty() {
+        return Err(last_err.unwrap_or("invalid node count"));
     }
     Ok(nodes)
+}
+
+fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
+    let field = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+    let kind = field("type");
+    let host = field("server");
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host);
+    let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+    let password = field("password");
+    let source_name = field("name");
+    let mut name = source_name.clone();
+    if host.is_empty()
+        || name.chars().any(char::is_control)
+        || host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '[' | ']' | '/' | '\\' | '@' | '?' | '#')
+        })
+        || (host.contains(':') && !ipv6)
+        || (v["server"].as_str().is_some_and(|s| s.starts_with('[')) && !ipv6)
+    {
+        return Err("invalid name or host");
+    }
+    let port = match &v["port"] {
+        Value::String(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<u16>().ok()
+        }
+        value => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+    }
+    .filter(|n| *n != 0)
+    .ok_or("bad port")?;
+    v["server"] = json!(host);
+    v["port"] = json!(port);
+    use sha2::{Digest, Sha256};
+    v.as_object_mut().ok_or("invalid node")?.remove("name");
+    let connection_id = Sha256::digest(v.to_string()).into();
+    if name.is_empty() {
+        name = format!("{kind}-{}", i + 1)
+    }
+    if nodes.iter().any(|n| n.name == name) {
+        name = format!("{name} [{kind}-{}]", i + 1)
+    }
+    if nodes.iter().any(|n| n.name == name) {
+        return Err("duplicate name");
+    }
+    let server = if ipv6 {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let endpoint_spec = host.parse::<std::net::IpAddr>().is_err().then(|| v.clone());
+    let engine = if kind == "tsubasa" {
+        Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
+    } else {
+        if kind == "trojan"
+            && !v["alpn"].is_null()
+            && !v["alpn"].as_array().is_some_and(Vec::is_empty)
+        {
+            return Err("explicit Trojan ALPN unsupported");
+        }
+        if v.get("udp").is_none() && v["flow"] != "xtls-rprx-vision" {
+            v["udp"] = json!(true);
+        }
+        v["name"] = json!(name);
+        let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
+        Engine::Native(
+            meow_config::proxy_parser::parse_proxy(&m, false).map_err(|_| match kind.as_str() {
+                "ss" => "SS rejected",
+                "vless" => "VLESS rejected",
+                "vmess" => "VMess rejected",
+                "hysteria2" => "HY2 rejected",
+                "trojan" => "Trojan rejected",
+                "anytls" => "AnyTLS rejected",
+                "socks5" => "SOCKS rejected",
+                _ => "proxy rejected",
+            })?,
+        )
+    };
+    Ok(Node {
+        name,
+        source_name,
+        connection_id,
+        kind,
+        server,
+        engine,
+        endpoint_spec,
+    })
 }
 pub enum UdpTarget {
     Native(Arc<dyn Proxy>),
@@ -532,7 +721,7 @@ impl Node {
             v["ws-opts"]["headers"]["Host"] = host;
         }
         v["name"] = json!(self.name);
-        let mut pinned = parse_specs(std::iter::once(Ok(v)))?;
+        let mut pinned = parse_specs(std::iter::once(Ok(v)), false)?;
         let node = Arc::try_unwrap(pinned.remove(0)).map_err(|_| "shared node")?;
         self.server = node.server;
         self.engine = node.engine;
@@ -585,5 +774,80 @@ impl Node {
         })
         .await
         .map_err(|_| "dial timeout")?
+    }
+}
+
+#[cfg(test)]
+mod uri_spec_tests {
+    use super::*;
+
+    #[test]
+    fn allow_insecure_uri_is_gated() {
+        let link = "vless://00112233-4455-4677-8899-aabbccddeeff@example.org:443?security=tls&type=ws&sni=example.org&allowInsecure=1#ws";
+        assert!(spec(link, false).unwrap().get("skip-cert-verify").is_none());
+        assert_eq!(spec(link, true).unwrap()["skip-cert-verify"], json!(true));
+
+        let vmess = format!(
+            "vmess://{}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                json!({"ps":"vm","add":"example.org","port":443,"id":"00112233-4455-4677-8899-aabbccddeeff","net":"tcp","tls":"tls","allowInsecure":true})
+                    .to_string()
+            )
+        );
+        assert!(
+            spec(&vmess, false)
+                .unwrap()
+                .get("skip-cert-verify")
+                .is_none()
+        );
+        assert_eq!(spec(&vmess, true).unwrap()["skip-cert-verify"], json!(true));
+    }
+
+    #[test]
+    fn mihomo_vless_reality_and_vision_fields_are_mapped() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let v = spec(
+            &format!(
+                "vless://00112233-4455-4677-8899-aabbccddeeff@example.org:443?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.org&pbk={key}&sid=01&fp=chrome#vision"
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(v["network"], "tcp");
+        assert_eq!(v["flow"], "xtls-rprx-vision");
+        assert_eq!(v["client-fingerprint"], "chrome");
+        assert_eq!(v["reality-opts"]["public-key"], key);
+        assert_eq!(v["reality-opts"]["short-id"], "01");
+        let v = spec(
+            &format!(
+                "vless://00112233-4455-4677-8899-aabbccddeeff@example.org:443?security=reality&type=ws&sni=example.org&pbk={key}&sid=02&fp=random&path=%2Fws&host=example.org#reality-ws"
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(v["network"], "ws");
+        assert_eq!(v["ws-opts"]["path"], "/ws");
+        assert_eq!(v["ws-opts"]["headers"]["Host"], "example.org");
+    }
+
+    #[test]
+    fn hy2_and_socks_uri_fields_are_mapped() {
+        let v = spec(
+            "hy2://fixture@example.org:443?sni=example.org&obfs=salamander&obfs-password=obfs&mport=20000-30000&pinSHA256=0101010101010101010101010101010101010101010101010101010101010101#obfs",
+            true,
+        )
+        .unwrap();
+        assert_eq!(v["type"], "hysteria2");
+        assert_eq!(v["obfs"], "salamander");
+        assert_eq!(v["obfs-password"], "obfs");
+        assert_eq!(v["ports"], "20000-30000");
+        assert_eq!(v["fingerprint"].as_str().unwrap().len(), 64);
+
+        let user = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "u:p");
+        let v = spec(&format!("socks://{user}@example.org:1080#s"), true).unwrap();
+        assert_eq!(v["type"], "socks5");
+        assert_eq!(v["username"], "u");
+        assert_eq!(v["password"], "p");
     }
 }

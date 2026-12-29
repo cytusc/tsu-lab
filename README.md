@@ -4,16 +4,17 @@
 
 独立 Rust 实验客户端。以 [Yamabiko 312.25-perf.3](https://github.com/cytusc/yamabiko/commit/7af65b621be2a6929be8b29e3c6fcbbc6eaa0320) 为 Git 历史基线，线协议参照 [Tsubasa 312.25-perf.3](https://github.com/cytusc/tsubasa/commit/09bcc544f0adc833abf85c6519a5a369aab88b06)。沿用 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 的非商业条款。第三方组件按各自许可证使用。
 
-这是开发中的客户端，保留现有 Go 服务端。Rust 进程内直接运行协议适配器。六类订阅适配器来自 MIT 许可的 meow-config / meow-common 0.33.3，虚拟网卡接入使用 tun2proxy 0.8.10。依赖中包括 BoringSSL 等原生库。
+这是开发中的客户端，保留现有 Go 服务端。Rust 进程内直接运行协议适配器。七类订阅适配器来自 MIT 许可的 meow-config / meow-common 0.33.3，虚拟网卡接入使用 tun2proxy 0.8.10。依赖中包括 BoringSSL 等原生库。
 
 | 出站 | 已实现的范围 |
 | --- | --- |
-| VMess | AEAD TCP 或 WS + TLS，支持 Base64 JSON 链接和 Mihomo YAML |
-| VLESS | 链接支持 gRPC gun 或 WS + TLS。Mihomo YAML 也支持 TCP + REALITY + Vision、WS + REALITY |
-| Hysteria2 | QUIC、密码认证、SNI。Mihomo YAML 支持端口跳跃和 Salamander |
+| VMess | AEAD TCP 或 WS，支持 TLS 或非 TLS、Base64 JSON 链接和 Mihomo YAML |
+| VLESS | 链接和 Mihomo YAML 支持 TCP、WS、gRPC gun，TLS 或 REALITY + Vision，支持 `allowInsecure` |
+| Hysteria2 | QUIC、密码认证、SNI、端口跳跃、SHA-256 指纹、Salamander/Gecko 混淆；支持链接和 Mihomo YAML |
 | Shadowsocks | 显式百分号编码或 SIP002 用户信息。Mihomo YAML 支持 AES-GCM 和 ChaCha20-Poly1305 |
-| Trojan | TCP + TLS 链接和 YAML，YAML 也支持 WS。使用依赖默认 ALPN |
-| AnyTLS | TLS 和密码认证，支持链接和 YAML，依赖管理会话池 |
+| Trojan | TCP 或 WS + TLS 链接和 YAML，支持 `allowInsecure`。使用依赖默认 ALPN |
+| AnyTLS | TLS 和密码认证，支持链接和 YAML，支持 `allowInsecure`，依赖管理会话池 |
+| SOCKS5 | `socks://` 或 `socks5://` 链接（Base64 凭据）和 Mihomo YAML |
 | Tsubasa | Rust v2 UDP 基础流，Argon2id、X25519、HKDF、AES-GCM、路径反馈、流窗口、重传和接收端 FEC |
 
 Tsubasa 每条 TCP 连接单独握手，使用一条路径，协商 CapStream。仅适用于允许基础 v2 流的服务端。多路径、混合后量子握手、312 短头、UDP 目标、发送端 FEC 和会话复用列在路线图中。接收 FEC 每条带最多 256 个数据包，修复符号上限为 `2*k+8`。
@@ -32,9 +33,9 @@ target\debug\tsu-lab.exe -config yamabiko.toml --check
 target\debug\tsu-lab.exe -config yamabiko.toml
 ```
 
-仅在首次使用时复制模板，随后替换演示节点。配置含凭据，限制为当前用户可读。支持逐行 URI、标准或 URL-safe Base64，以及 Clash/Mihomo YAML 的顶层 `proxies` 列表。YAML 中的代理组、规则和外部 provider 不参与导入。环境变量 `TSULAB_SUBSCRIPTION` 优先于 `[subscription].url`，订阅取代 `nodes` 数组。订阅下载仅允许 HTTPS 或本机回环 HTTP，并禁止重定向。
+仅在首次使用时复制模板，随后替换演示节点。配置含凭据，限制为当前用户可读。支持逐行 URI、标准或 URL-safe Base64，以及 Clash/Mihomo YAML 的顶层 `proxies` 列表。YAML 中的代理组、规则和外部 provider 不参与导入。订阅会跳过不支持的条目，但至少需要一个有效节点；重复且值相同的查询参数会合并，冲突参数仍会拒绝。环境变量 `TSULAB_SUBSCRIPTION` 优先于 `[subscription].url`，订阅取代 `nodes` 数组。订阅下载仅允许 HTTPS 或本机回环 HTTP，并禁止重定向。
 
-出站默认校验证书。只有本地 TOML 显式设置 `[subscription].allow-insecure-node-tls = true` 时，YAML 节点自身的 `skip-cert-verify` 才生效。订阅下载始终校验证书。所有出站当前只转发 TCP 目标。
+出站默认校验证书。只有本地 TOML 显式设置 `[subscription].allow-insecure-node-tls = true` 时，订阅 URI 的 `allowInsecure`/`insecure` 或 YAML 节点的 `skip-cert-verify` 才生效；本地 `nodes` 中的 URI 按显式配置生效。订阅下载始终校验证书。所有出站当前只转发 TCP 目标。
 
 `--help` 和 `--version` 无需配置文件。`--check` 在本地校验监听、模式和节点构造。配置订阅时仅检查本地配置和 URL，启动时才下载并校验订阅节点与 `active`。检查模式无需监听、DNS 或网络。配置文件缺失、TOML 格式或字段类型错误、节点无效和监听失败均返回非零退出码。
 配置路径相对于启动进程的工作目录解析，也可传入绝对路径。
