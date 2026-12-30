@@ -28,31 +28,74 @@ async fn local(
 async fn status(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
     let connections = a.connections.lock().unwrap();
-    let servers = s.nodes.iter().map(|n| {
-        let count = connections.values().filter(|(node, _)| Arc::ptr_eq(node, n)).count();
-        json!({"name":n.name,"connections":count,"in_use":n.name==s.active,"lanes":[],"rtt_ms":null})
-    }).collect::<Vec<_>>();
+    let lane_map = a.effective_lanes();
+    let mut lane_connections: HashMap<String, usize> = HashMap::new();
+    for (_, entry) in connections.values() {
+        if let Some(lane) = entry.get("lane").and_then(Value::as_str) {
+            *lane_connections.entry(lane.to_owned()).or_default() += 1;
+        }
+    }
+    let lanes = lane_map
+        .iter()
+        .map(|(name, exit)| {
+            let node = s.nodes.iter().find(|n| &n.name == exit);
+            let closed = node.is_none() || (a.tun && node.is_some_and(|n| !n.udp_capable()));
+            json!({
+                "name": name,
+                "exit": exit,
+                "rtt_ms": a.rtt_ms(exit),
+                "connections": lane_connections.get(name).copied().unwrap_or(0),
+                "on": exit,
+                "closed": closed,
+            })
+        })
+        .collect::<Vec<_>>();
+    let servers = s
+        .nodes
+        .iter()
+        .map(|n| {
+            let count = connections
+                .values()
+                .filter(|(node, _)| Arc::ptr_eq(node, n))
+                .count();
+            let node_lanes = lane_map
+                .iter()
+                .filter(|(_, exit)| *exit == &n.name)
+                .map(|(lane, _)| lane.clone())
+                .collect::<Vec<_>>();
+            json!({
+                "name": n.name,
+                "connections": count,
+                "in_use": n.name == s.active || !node_lanes.is_empty(),
+                "lanes": node_lanes,
+                "rtt_ms": a.rtt_ms(&n.name),
+            })
+        })
+        .collect::<Vec<_>>();
     Json(json!({
-        "version":concat!("tsu-lab-",env!("CARGO_PKG_VERSION")),
-        "active":s.active,"exits":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),
-        "servers":servers,"paths":[],"lanes":[],
-        "stats":{
-            "bytes_up":a.up.load(Relaxed),"bytes_down":a.down.load(Relaxed),
-            "active_connections":connections.len(),"total_connections":a.total_connections.load(Relaxed),
+        "version": concat!("tsu-lab-", env!("CARGO_PKG_VERSION")),
+        "active": s.active,
+        "exits": s.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+        "servers": servers,
+        "paths": [],
+        "lanes": lanes,
+        "names": a.policy.as_ref().and_then(|p| p.names_stats()),
+        "stats": {
+            "bytes_up": a.up.load(Relaxed),
+            "bytes_down": a.down.load(Relaxed),
+            "active_connections": connections.len(),
+            "total_connections": a.total_connections.load(Relaxed),
+            "rtt_ms": a.rtt_ms(&s.active),
         },
-        "udp_targets":s.current().is_some_and(|n| n.udp_capable()),
-        "udp_negotiated":s.current().and_then(|n| n.negotiated_udp()),
-        "tun":a.tun,
-        "protocol":s.current().map(|n|n.kind.clone()),
+        "udp_targets": s.current().is_some_and(|n| n.udp_capable()),
+        "udp_negotiated": s.current().and_then(|n| n.negotiated_udp()),
+        "tun": a.tun,
+        "protocol": s.current().map(|n| n.kind.clone()),
     }))
 }
 async fn fields(Shared(a): Shared<App>) -> Json<Value> {
     let s = a.state.read().await;
-    let lanes = a
-        .policy
-        .as_ref()
-        .map(|p| p.lanes().clone())
-        .unwrap_or_default();
+    let lanes = a.effective_lanes();
     let names_enabled = a.policy.as_ref().is_some_and(|p| p.names_enabled);
     Json(
         json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":lanes,"names_enabled":names_enabled}),
@@ -67,9 +110,9 @@ async fn preview(
         .map(|host| host.trim().trim_end_matches('.'))
         .filter(|host| host.parse::<std::net::IpAddr>().is_ok() || policy::valid_name(host))
         .ok_or(Code::BAD_REQUEST)?;
-    let way = match &a.policy {
-        Some(policy) => policy.decide(host).await,
-        None => policy::Way::Proxy,
+    let (way, rule) = match &a.policy {
+        Some(policy) => policy.decide_detail(host, false).await,
+        None => (policy::Way::Proxy, "默认出口".to_owned()),
     };
     let s = a.state.read().await;
     let (target, exit) = match &way {
@@ -78,17 +121,14 @@ async fn preview(
         policy::Way::Proxy => ("proxy", s.current().map(|node| node.name.clone())),
         policy::Way::Lane(lane) => (
             lane.as_str(),
-            a.policy
-                .as_ref()
-                .and_then(|policy| policy.lanes().get(lane))
-                .cloned(),
+            a.effective_lanes().get(lane).cloned(),
         ),
     };
     let running = exit
         .as_ref()
         .filter(|name| s.nodes.iter().any(|node| node.name == **name));
     Ok(Json(
-        json!({"address":host,"rule":"","target":target,"group":target,"configured":exit,"running":running,"dns":null,"caveat":null,"lines":[],"row":null}),
+        json!({"address":host,"rule":rule,"target":target,"group":target,"configured":exit,"running":running,"dns":null,"caveat":null,"lines":[],"row":null}),
     ))
 }
 
@@ -190,7 +230,7 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
         if dns {
             policy::probe_dns(n).await
         } else if use_protocol {
-            n.dial("example.com", 443).await.map(drop)
+            n.probe_protocol().await
         } else if url && !app.tun {
             url_test(n).await
         } else if app.tun {
@@ -230,6 +270,9 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
     .unwrap_or(Err("probe timeout"));
     let elapsed = start.elapsed();
     let ok = result.is_ok();
+    if ok && !dns {
+        app.note_rtt(&n.name, elapsed.as_millis().max(1) as u64);
+    }
     let method = if dns {
         "DNS"
     } else if use_protocol {
@@ -288,7 +331,15 @@ async fn probe(
         None if q.get("protocol").is_some_and(|value| value == "true") => Probe::Protocol,
         None => Probe::Default,
     };
+    if matches!(mode, Probe::Protocol) {
+        node.warm_protocol().await;
+    }
     Ok(Json(measure(&a, &node, mode).await))
+}
+
+pub(crate) async fn background_probe(app: &App, node: &Arc<Node>) {
+    node.warm_protocol().await;
+    let _ = measure(app, node, Probe::Protocol).await;
 }
 
 async fn list(Shared(a): Shared<App>) -> Json<Value> {
@@ -322,8 +373,31 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
     let Some(name) = q.get("exit") else {
         return Code::BAD_REQUEST;
     };
-    if q.contains_key("lane") {
-        return Code::NOT_IMPLEMENTED;
+    if let Some(lane) = q.get("lane") {
+        let Some(policy) = a.policy.as_ref() else {
+            return Code::NOT_FOUND;
+        };
+        if !policy.lanes().contains_key(lane) {
+            return Code::NOT_FOUND;
+        }
+        let s = a.state.read().await;
+        let Some(node) = s.nodes.iter().find(|n| n.name == *name) else {
+            return Code::NOT_FOUND;
+        };
+        if a.tun && !node.udp_capable() {
+            return Code::NOT_IMPLEMENTED;
+        }
+        drop(s);
+        let old = a.effective_lanes().get(lane).cloned();
+        a.lane_overrides
+            .write()
+            .unwrap()
+            .insert(lane.clone(), name.clone());
+        a.log(format!(
+            "分流组 {lane} 出口切换：{} → {name}",
+            old.as_deref().unwrap_or("—")
+        ));
+        return Code::OK;
     }
     let mut s = a.state.write().await;
     if !s.nodes.iter().any(|n| n.name == *name) {
@@ -332,7 +406,11 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
     if a.tun && s.nodes.iter().any(|n| n.name == *name && !n.udp_capable()) {
         return Code::NOT_IMPLEMENTED;
     }
-    s.active = name.clone();
+    let old = std::mem::replace(&mut s.active, name.clone());
+    drop(s);
+    if old != *name {
+        a.log(format!("默认出口切换：{old} → {name}"));
+    }
     Code::OK
 }
 async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
@@ -404,6 +482,7 @@ async fn reload(Shared(a): Shared<App>, body: String) -> std::result::Result<Str
         Err(reason) => {
             s.refresh_result = Some("failed");
             eprintln!("subscription refresh failed: {reason}");
+            a.log(format!("订阅刷新失败：{reason}"));
             return Err(Code::BAD_GATEWAY);
         }
     };
@@ -416,7 +495,9 @@ async fn reload(Shared(a): Shared<App>, body: String) -> std::result::Result<Str
         .unwrap_or_default()
         .as_secs()
         .to_string();
-    Ok(format!("{} nodes from the subscription", s.nodes.len()))
+    let message = format!("{} nodes from the subscription", s.nodes.len());
+    a.log(format!("订阅刷新成功：{} 个节点", s.nodes.len()));
+    Ok(message)
 }
 pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
     let router = Router::new()
@@ -444,7 +525,15 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
         )
         .route(
             "/logs",
-            get(|| async { Json(json!({"lines":[],"last":0})) }),
+            get(
+                |Shared(a): Shared<App>, Query(query): Query<HashMap<String, String>>| async move {
+                    let since = query
+                        .get("since")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Json(a.logs_since(since))
+                },
+            ),
         )
         .route("/names", get(|Shared(a): Shared<App>| async move {
             let policy = a.policy.as_ref();
@@ -477,10 +566,10 @@ mod tests {
             policy::Policy::load(&doc, &[], std::path::Path::new(".")).unwrap(),
         ));
         let kernel = Arc::new(kernel);
-        for (host, expected) in [
-            ("a.blocked.test", "block"),
-            ("direct.test.", "direct"),
-            ("192.0.2.1", "proxy"),
+        for (host, expected, rule) in [
+            ("a.blocked.test", "block", "suffix,blocked.test,block"),
+            ("direct.test.", "direct", "suffix,direct.test,direct"),
+            ("192.0.2.1", "proxy", "默认出口"),
         ] {
             let Json(value) = preview(
                 Shared(kernel.clone()),
@@ -489,7 +578,98 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(value["target"], expected);
+            assert_eq!(value["rule"], rule);
         }
+        let recent = kernel.policy.as_ref().unwrap().recent_names();
+        assert!(recent.is_empty(), "preview must not pollute names history");
+    }
+
+    #[tokio::test]
+    async fn status_reports_lanes_probe_rtt_logs_and_hot_switch() {
+        let nodes = nodes::parse(&[
+            "socks5://127.0.0.1:15100#fixture".to_owned(),
+            "socks5://127.0.0.1:15200#second".to_owned(),
+        ])
+        .unwrap();
+        let doc = "[route]\nrules=[]\n[lanes]\nwork='fixture'\n".parse().unwrap();
+        let policy = Arc::new(policy::Policy::load(&doc, &nodes, std::path::Path::new(".")).unwrap());
+        let state = State {
+            active: "fixture".into(),
+            nodes,
+            subscription: String::new(),
+            updated: String::new(),
+            refresh_result: None,
+        };
+        let app = Arc::new(Kernel {
+            policy: Some(policy),
+            egress: Default::default(),
+            connections: Default::default(),
+            total_connections: 0.into(),
+            refreshing: Default::default(),
+            state: RwLock::new(state),
+            up: 0.into(),
+            down: 0.into(),
+            listen: "127.0.0.1:19360".parse().unwrap(),
+            control: "127.0.0.1:19361".parse().unwrap(),
+            tun: false,
+            allow_insecure_node_tls: false,
+            stop: Default::default(),
+            lane_overrides: Default::default(),
+            probe_rtt: Default::default(),
+            logs: Default::default(),
+        });
+        app.note_rtt("fixture", 42);
+        let node = { app.state.read().await.nodes[0].clone() };
+        {
+            let mut connections = app.connections.lock().unwrap();
+            connections.insert(
+                "127.0.0.1:40000".parse().unwrap(),
+                (
+                    node,
+                    json!({"proto":"tcp","local":"127.0.0.1:40000","remote":"1.2.3.4:443","exit":"fixture","lane":"work"}),
+                ),
+            );
+        }
+        let Json(before) = status(Shared(app.clone())).await;
+        assert_eq!(before["lanes"][0]["name"], "work");
+        assert_eq!(before["lanes"][0]["exit"], "fixture");
+        assert_eq!(before["lanes"][0]["rtt_ms"], 42);
+        assert_eq!(before["lanes"][0]["connections"], 1);
+        assert_eq!(before["stats"]["rtt_ms"], 42);
+        assert_eq!(before["servers"][0]["rtt_ms"], 42);
+        assert_eq!(before["servers"][0]["connections"], 1);
+        assert_eq!(before["servers"][0]["lanes"][0], "work");
+        let code = switch(
+            Shared(app.clone()),
+            Query(HashMap::from([
+                ("lane".into(), "work".into()),
+                ("exit".into(), "second".into()),
+            ])),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let Json(after) = status(Shared(app.clone())).await;
+        assert_eq!(after["lanes"][0]["exit"], "second");
+        assert_eq!(after["servers"][1]["lanes"][0], "work");
+        let logs = app.logs_since(0);
+        assert!(
+            logs["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line["text"].as_str().unwrap().contains("分流组 work"))
+        );
+        let Json(fields) = fields(Shared(app.clone())).await;
+        assert_eq!(fields["lanes"]["work"], "second");
+        let missing = switch(
+            Shared(app.clone()),
+            Query(HashMap::from([
+                ("lane".into(), "missing".into()),
+                ("exit".into(), "second".into()),
+            ])),
+        )
+        .await;
+        assert_eq!(missing, Code::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -618,6 +798,9 @@ mod tests {
             tun: false,
             allow_insecure_node_tls: false,
             stop: Default::default(),
+            lane_overrides: Default::default(),
+            probe_rtt: Default::default(),
+            logs: Default::default(),
         });
         let gate = app.refreshing.lock().await;
         let Json(initial) = subscription(Shared(app.clone())).await;

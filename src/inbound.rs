@@ -151,6 +151,8 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         .await;
     }
     let http = command == Command::Http;
+    let original_host = host.clone();
+    let mut lane: Option<String> = None;
     let opened: std::result::Result<(Stream, Option<Arc<crate::nodes::Node>>), String> =
         match app.route(&host, port).await {
             crate::RouteDecision::Block => {
@@ -169,11 +171,17 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
                 .await
                 .map(|stream| (Box::new(stream) as Stream, None))
                 .map_err(|error| error.to_string()),
-            crate::RouteDecision::Node { node, host } => node
-                .dial(&host, port)
-                .await
-                .map(|stream| (stream, Some(node)))
-                .map_err(|reason| reason.to_owned()),
+            crate::RouteDecision::Node {
+                node,
+                host,
+                lane: used,
+            } => {
+                lane = used;
+                node.dial(&host, port)
+                    .await
+                    .map(|stream| (stream, Some(node)))
+                    .map_err(|reason| reason.to_owned())
+            }
         };
     let (mut remote, node) = match opened {
         Ok(pair) => pair,
@@ -184,7 +192,10 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
                 &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
             };
             write.write_all(reply).await?;
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                reason,
+            ));
         }
     };
     let reply: &[u8] = if http {
@@ -199,7 +210,12 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         format!("{host}:{port}")
     };
     if let Some(node) = &node {
-        let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"app":"","pid":null,"exit":node.name});
+        let domain = if original_host.parse::<std::net::IpAddr>().is_ok() {
+            None
+        } else {
+            Some(original_host)
+        };
+        let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"domain":domain,"app":"","pid":null,"exit":node.name,"lane":lane});
         let mut connections = app.connections.lock().unwrap();
         connections.insert(local, (node.clone(), entry));
         app.total_connections.fetch_add(1, Ordering::Relaxed);

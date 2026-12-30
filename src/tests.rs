@@ -60,6 +60,9 @@ pub(crate) fn direct_kernel() -> crate::Kernel {
         tun: false,
         allow_insecure_node_tls: false,
         stop: Default::default(),
+        lane_overrides: Default::default(),
+        probe_rtt: Default::default(),
+        logs: Default::default(),
     }
 }
 

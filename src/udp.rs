@@ -190,7 +190,7 @@ async fn flow_app(
             tokio::select! { _ = send => {}, _ = receive => {} }
             return;
         }
-        RouteDecision::Node { node, host } => (node, host),
+        RouteDecision::Node { node, host, .. } => (node, host),
     };
     match node.dial_udp(&target, m.dst_port).await {
         Ok(crate::nodes::UdpTarget::Native(proxy)) => {

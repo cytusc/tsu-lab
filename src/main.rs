@@ -24,8 +24,29 @@ type App = Arc<Kernel>;
 enum RouteDecision {
     Direct,
     Block,
-    Node { node: Arc<Node>, host: String },
+    Node {
+        node: Arc<Node>,
+        host: String,
+        lane: Option<String>,
+    },
 }
+
+#[derive(Default)]
+struct RuntimeLog {
+    next: u64,
+    lines: std::collections::VecDeque<(u64, String)>,
+}
+
+impl RuntimeLog {
+    fn push(&mut self, text: String) {
+        if self.lines.len() == 400 {
+            self.lines.pop_front();
+        }
+        self.next += 1;
+        self.lines.push_back((self.next, text));
+    }
+}
+
 struct Kernel {
     policy: Option<Arc<policy::Policy>>,
     egress: std::sync::RwLock<Option<direct::Egress>>,
@@ -41,6 +62,9 @@ struct Kernel {
     tun: bool,
     allow_insecure_node_tls: bool,
     stop: tun2proxy::CancellationToken,
+    lane_overrides: std::sync::RwLock<std::collections::HashMap<String, String>>,
+    probe_rtt: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    logs: std::sync::Mutex<RuntimeLog>,
 }
 struct State {
     nodes: Vec<Arc<Node>>,
@@ -55,6 +79,41 @@ impl State {
     }
 }
 impl Kernel {
+    fn effective_lanes(&self) -> std::collections::BTreeMap<String, String> {
+        let mut lanes: std::collections::BTreeMap<String, String> = self
+            .policy
+            .as_ref()
+            .map(|p| p.lanes().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        for (lane, exit) in self.lane_overrides.read().unwrap().iter() {
+            if let Some(slot) = lanes.get_mut(lane) {
+                *slot = exit.clone();
+            }
+        }
+        lanes
+    }
+    fn log(&self, text: impl Into<String>) {
+        self.logs.lock().unwrap().push(text.into());
+    }
+    fn logs_since(&self, since: u64) -> serde_json::Value {
+        let logs = self.logs.lock().unwrap();
+        let lines = logs
+            .lines
+            .iter()
+            .filter(|(id, _)| *id > since)
+            .map(|(_, text)| serde_json::json!({"text": text}))
+            .collect::<Vec<_>>();
+        serde_json::json!({"last": logs.next, "lines": lines})
+    }
+    fn note_rtt(&self, name: &str, ms: u64) {
+        self.probe_rtt
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), ms.max(1));
+    }
+    fn rtt_ms(&self, name: &str) -> Option<u64> {
+        self.probe_rtt.lock().unwrap().get(name).copied()
+    }
     async fn route(&self, host: &str, _port: u16) -> RouteDecision {
         let active = self.state.read().await.current();
         let Some(policy) = self.policy.clone() else {
@@ -62,31 +121,35 @@ impl Kernel {
                 Some(node) => RouteDecision::Node {
                     node,
                     host: host.to_owned(),
+                    lane: None,
                 },
                 None => RouteDecision::Block,
             };
         };
-        match policy.decide(host).await {
+        let (way, _) = policy.decide_detail(host, true).await;
+        match way {
             policy::Way::Direct => RouteDecision::Direct,
             policy::Way::Block => RouteDecision::Block,
             policy::Way::Proxy => match active {
                 Some(node) => RouteDecision::Node {
                     host: resolve_tunnel(&policy, &node, host).await,
                     node,
+                    lane: None,
                 },
                 None => RouteDecision::Block,
             },
             policy::Way::Lane(lane) => {
+                let exit = self.effective_lanes().get(&lane).cloned();
                 let state = self.state.read().await;
-                let node = policy
-                    .lanes()
-                    .get(&lane)
-                    .and_then(|name| state.nodes.iter().find(|n| n.name == *name).cloned());
+                let node = exit
+                    .as_deref()
+                    .and_then(|name| state.nodes.iter().find(|n| n.name == name).cloned());
                 drop(state);
                 match node {
                     Some(node) => RouteDecision::Node {
                         host: resolve_tunnel(&policy, &node, host).await,
                         node,
+                        lane: Some(lane),
                     },
                     None => RouteDecision::Block,
                 }
@@ -400,6 +463,35 @@ async fn launch() -> Result<()> {
         stop: stop.clone(),
         up: 0.into(),
         down: 0.into(),
+        lane_overrides: Default::default(),
+        probe_rtt: Default::default(),
+        logs: Default::default(),
+    });
+    {
+        let state = app.state.read().await;
+        app.log(format!(
+            "TsuLab {} 启动（{} 模式，{} 个节点，当前出口 {}）",
+            env!("CARGO_PKG_VERSION"),
+            if tun { "TUN" } else { "代理" },
+            state.nodes.len(),
+            state.active
+        ));
+    }
+    let probe_app = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = probe_app.stop.cancelled() => break,
+                _ = tick.tick() => {
+                    let node = probe_app.state.read().await.current();
+                    if let Some(node) = node {
+                        let _ = control::background_probe(&probe_app, &node).await;
+                    }
+                }
+            }
+        }
     });
     let adapter_stop = tun2proxy::CancellationToken::new();
     let mut adapter = if tun {

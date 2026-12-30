@@ -63,9 +63,8 @@ impl Client {
             tcp: Default::default(),
         }
     }
-    async fn connect(&self) -> Result<Session, &'static str> {
-        let psk = self
-            .psk
+    async fn psk(&self) -> Result<&[u8; 32], &'static str> {
+        self.psk
             .get_or_try_init(|| async {
                 static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
                 let permit = BUDGET.acquire().await.unwrap();
@@ -86,7 +85,10 @@ impl Client {
                 .await
                 .map_err(|_| "derivation failed")?
             })
-            .await?;
+            .await
+    }
+    async fn connect(&self) -> Result<Session, &'static str> {
+        let psk = self.psk().await?;
         let session =
             Session::connect(&self.addr, psk)
                 .await
@@ -97,6 +99,22 @@ impl Client {
                 })?;
         *self.negotiated_udp.lock().unwrap() = Some(session.datagram);
         Ok(session)
+    }
+    /// Derives the Tsubasa PSK ahead of a timed probe.
+    pub async fn warm(&self) -> Result<(), &'static str> {
+        self.psk().await.map(|_| ())
+    }
+    /// Measures a fresh protocol handshake without touching the pooled session.
+    pub async fn probe(&self) -> Result<(), &'static str> {
+        let psk = self.psk().await?;
+        Session::connect(&self.addr, psk)
+            .await
+            .map(|_| ())
+            .map_err(|error| match error.kind() {
+                ErrorKind::TimedOut => "handshake timeout",
+                ErrorKind::InvalidData => "invalid handshake response",
+                _ => crate::nodes::io_failure(&error),
+            })
     }
     pub fn negotiated_udp(&self) -> Option<bool> {
         *self.negotiated_udp.lock().unwrap()

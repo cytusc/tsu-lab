@@ -866,6 +866,31 @@ impl Node {
         .await
         .map_err(|_| "dial timeout")?
     }
+    /// Derives per-node probe secrets outside the measured round trip.
+    pub async fn warm_protocol(&self) {
+        if let Engine::Tsu(client) = &self.engine {
+            let _ = client.warm().await;
+        }
+    }
+    /// Completes one real protocol handshake (a fresh Tsubasa session or a
+    /// native proxy dial) so protocol probes measure the node round trip.
+    pub async fn probe_protocol(&self) -> Result<()> {
+        match &self.engine {
+            Engine::Tsu(client) => client.probe().await,
+            Engine::Native(proxy) => {
+                let mut metadata = Metadata {
+                    dst_port: 443,
+                    ..Default::default()
+                };
+                metadata.host = "example.com".into();
+                proxy
+                    .dial_tcp(&metadata)
+                    .await
+                    .map(|_| ())
+                    .map_err(dial_failure)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

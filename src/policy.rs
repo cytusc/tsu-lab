@@ -3,13 +3,14 @@
 //! hands us the domain from its virtual DNS), and direct/blocked/domain
 //! traffic is decided before any outbound is opened.
 use crate::nodes::Node;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -73,13 +74,19 @@ pub enum Way {
     Lane(String),
 }
 
+#[derive(Clone, Debug)]
+struct Match {
+    way: Way,
+    rule: String,
+}
+
 #[derive(Default)]
 struct Rules {
-    exact: HashMap<String, Way>,
-    suffix: HashMap<String, Way>,
-    listed: HashMap<String, Way>,
-    keywords: Vec<(String, Way)>,
-    nets: Vec<(u32, u32, Way)>,
+    exact: HashMap<String, Match>,
+    suffix: HashMap<String, Match>,
+    listed: HashMap<String, Match>,
+    keywords: Vec<(String, Match)>,
+    nets: Vec<(u32, u32, Match)>,
 }
 
 fn clean_name(s: &str) -> String {
@@ -225,27 +232,31 @@ impl Rules {
                 Way::Lane(lane)
             }
         };
+        let matched = Match {
+            way,
+            rule: line.trim().to_owned(),
+        };
         match kind.as_str() {
             "domain" | "full" => {
                 let name = clean_name(value);
                 if !valid_name(&name) {
                     return Err("invalid rule domain");
                 }
-                self.exact.insert(name, way);
+                self.exact.insert(name, matched);
             }
             "suffix" | "domain-suffix" => {
                 let name = clean_name(value);
                 if !valid_name(&name) {
                     return Err("invalid rule suffix");
                 }
-                self.suffix.insert(name, way);
+                self.suffix.insert(name, matched);
             }
             "keyword" | "domain-keyword" => {
                 let word = value.to_ascii_lowercase();
                 if word.is_empty() || word.contains([' ', '\t']) {
                     return Err("invalid rule keyword");
                 }
-                self.keywords.push((word, way));
+                self.keywords.push((word, matched));
             }
             "list" => {
                 let path = list_path(value, dir)?;
@@ -266,17 +277,19 @@ impl Rules {
                     {
                         continue;
                     }
+                    let item = Match {
+                        way: matched.way.clone(),
+                        rule: matched.rule.clone(),
+                    };
                     match list_entry(line) {
                         Some(ListEntry::Name(name)) => {
                             // A rule written out wins over a list entry for the same suffix.
                             if !self.suffix.contains_key(&name) {
-                                self.listed.insert(name, way.clone());
+                                self.listed.insert(name, item);
                             }
                         }
-                        Some(ListEntry::Keyword(word)) => self.keywords.push((word, way.clone())),
-                        Some(ListEntry::Net(range)) => {
-                            self.nets.push((range.0, range.1, way.clone()))
-                        }
+                        Some(ListEntry::Keyword(word)) => self.keywords.push((word, item)),
+                        Some(ListEntry::Net(range)) => self.nets.push((range.0, range.1, item)),
                         None => continue,
                     }
                 }
@@ -286,33 +299,38 @@ impl Rules {
         Ok(())
     }
 
-    fn match_name(&self, name: &str) -> Option<&Way> {
+    fn lookup_name(&self, name: &str) -> Option<&Match> {
         let name = name.trim().trim_matches('.').to_ascii_lowercase();
-        if let Some(way) = self.exact.get(&name) {
-            return Some(way);
+        if let Some(matched) = self.exact.get(&name) {
+            return Some(matched);
         }
         let mut rest = name.as_str();
         loop {
-            if let Some(way) = self.suffix.get(rest).or_else(|| self.listed.get(rest)) {
-                return Some(way);
+            if let Some(matched) = self.suffix.get(rest).or_else(|| self.listed.get(rest)) {
+                return Some(matched);
             }
             match rest.find('.') {
                 Some(i) => rest = &rest[i + 1..],
                 None => break,
             }
         }
-        if let Some((_, way)) = self.keywords.iter().find(|(word, _)| name.contains(word)) {
-            return Some(way);
+        if let Some((_, matched)) = self.keywords.iter().find(|(word, _)| name.contains(word)) {
+            return Some(matched);
         }
         None
     }
 
-    fn match_ip(&self, ip: Ipv4Addr) -> Option<Way> {
+    #[cfg(test)]
+    fn match_name(&self, name: &str) -> Option<&Way> {
+        self.lookup_name(name).map(|matched| &matched.way)
+    }
+
+    fn lookup_ip(&self, ip: Ipv4Addr) -> Option<&Match> {
         let ip = u32::from(ip);
         self.nets
             .iter()
             .find(|(a, b, _)| *a <= ip && ip <= *b)
-            .map(|(_, _, way)| way.clone())
+            .map(|(_, _, matched)| matched)
     }
 }
 
@@ -472,6 +490,25 @@ impl DnsCache {
     }
 }
 
+struct Decision {
+    at: SystemTime,
+    name: String,
+    verdict: &'static str,
+    lane: Option<String>,
+    by: String,
+    addrs: Vec<String>,
+    count: u32,
+}
+
+#[derive(Default)]
+struct Counters {
+    questions: u64,
+    proxy: u64,
+    direct: u64,
+    domestic: u64,
+    block: u64,
+}
+
 pub struct Policy {
     pub tun_addr: Option<TunAddr>,
     dns: Vec<Ipv4Addr>,
@@ -484,6 +521,8 @@ pub struct Policy {
     lanes: HashMap<String, String>,
     cache: DnsCache,
     direct_v6: DnsCache,
+    decisions: Mutex<VecDeque<Decision>>,
+    counters: Mutex<Counters>,
 }
 
 impl Policy {
@@ -607,30 +646,155 @@ impl Policy {
             lanes,
             cache: DnsCache::default(),
             direct_v6: DnsCache::default(),
+            decisions: Mutex::new(VecDeque::new()),
+            counters: Mutex::new(Counters::default()),
         })
     }
 
-    pub fn recent_names(&self) -> Vec<serde_json::Value> {
+    pub fn recent_names(&self) -> Vec<Value> {
         if !self.names_enabled {
             return Vec::new();
         }
-        let mut recent = Vec::new();
+        let decisions = self.decisions.lock().unwrap();
+        let recent: Vec<Value> = decisions
+            .iter()
+            .map(|item| {
+                let mut value = json!({
+                    "type": if item.addrs.iter().any(|ip| ip.contains(':')) { "AAAA" } else { "A" },
+                    "name": item.name,
+                    "verdict": item.verdict,
+                    "by": item.by,
+                    "addrs": item.addrs,
+                    "at": iso_time(item.at),
+                    "count": item.count,
+                });
+                if let Some(lane) = &item.lane {
+                    value["lane"] = json!(lane);
+                }
+                value
+            })
+            .collect();
+        let mut seen: std::collections::HashSet<String> = decisions
+            .iter()
+            .map(|item| item.name.to_ascii_lowercase())
+            .collect();
+        drop(decisions);
+        let mut cached = Vec::new();
         for cache in [&self.cache, &self.direct_v6] {
             let entries = cache.entries.lock().unwrap();
-            recent.extend(entries.iter().filter_map(|((exit, host), cell)| {
+            cached.extend(entries.iter().filter_map(|((exit, host), cell)| {
                 let (at, answer) = cell.get()?;
                 let ips = answer.as_ref()?;
+                if seen.contains(&host.to_ascii_lowercase()) {
+                    return None;
+                }
+                seen.insert(host.to_ascii_lowercase());
                 let kind = if ips.first().is_some_and(IpAddr::is_ipv6) { "AAAA" } else { "A" };
                 let by = if exit.is_some() { "隧道 DNS" } else { "本地 DNS" };
-                Some((*at, serde_json::json!({"type":kind,"name":host,"verdict":"dns","by":by,"addrs":ips})))
+                let now = SystemTime::now();
+                let at_text = iso_time(now.checked_sub(at.elapsed()).unwrap_or(now));
+                Some((
+                    *at,
+                    json!({
+                        "type": kind, "name": host, "verdict": "dns", "by": by,
+                        "addrs": ips, "at": at_text, "count": 1,
+                    }),
+                ))
             }));
         }
-        recent.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
-        recent
-            .into_iter()
-            .take(100)
-            .map(|(_, value)| value)
-            .collect()
+        cached.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut out = recent;
+        out.extend(cached.into_iter().map(|(_, value)| value));
+        out.truncate(100);
+        out
+    }
+
+    pub fn names_stats(&self) -> Option<Value> {
+        if !self.names_enabled {
+            return None;
+        }
+        let c = self.counters.lock().unwrap();
+        Some(json!({
+            "questions": c.questions,
+            "proxy": c.proxy,
+            "direct": c.direct,
+            "domestic": c.domestic,
+            "blocked": c.block,
+        }))
+    }
+
+    fn cached_addrs(&self, host: &str) -> Vec<String> {
+        let host = host.to_ascii_lowercase();
+        let mut out: Vec<String> = Vec::new();
+        for cache in [&self.cache, &self.direct_v6] {
+            let entries = cache.entries.lock().unwrap();
+            for ((_, name), cell) in entries.iter() {
+                if name.to_ascii_lowercase() != host {
+                    continue;
+                }
+                if let Some((_, Some(ips))) = cell.get() {
+                    for ip in ips {
+                        let text = ip.to_string();
+                        if !out.contains(&text) {
+                            out.push(text);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn record(&self, host: &str, way: &Way, by: &str) {
+        if !self.names_enabled {
+            return;
+        }
+        let (verdict, lane) = match way {
+            Way::Direct if by == "国内直连" => ("domestic", None),
+            Way::Direct => ("direct", None),
+            Way::Block => ("block", None),
+            Way::Proxy => ("proxy", None),
+            Way::Lane(lane) => ("proxy", Some(lane.clone())),
+        };
+        {
+            let mut c = self.counters.lock().unwrap();
+            c.questions += 1;
+            match verdict {
+                "proxy" => c.proxy += 1,
+                "direct" => c.direct += 1,
+                "domestic" => c.domestic += 1,
+                _ => c.block += 1,
+            }
+        }
+        let addrs = if host.parse::<IpAddr>().is_ok() {
+            Vec::new()
+        } else {
+            self.cached_addrs(host)
+        };
+        let now = SystemTime::now();
+        let mut recent = self.decisions.lock().unwrap();
+        if let Some(front) = recent.front_mut()
+            && front.name.eq_ignore_ascii_case(host)
+            && front.verdict == verdict
+            && front.lane == lane
+            && front.by == by
+            && front.at.elapsed().map_or(true, |d| d < Duration::from_secs(60))
+        {
+            front.count = front.count.saturating_add(1);
+            front.at = now;
+            front.addrs = addrs;
+            return;
+        }
+        recent.push_front(Decision {
+            at: now,
+            name: host.to_owned(),
+            verdict,
+            lane,
+            by: by.to_owned(),
+            addrs,
+            count: 1,
+        });
+        recent.truncate(100);
     }
 
     pub fn dns(&self) -> &[Ipv4Addr] {
@@ -647,35 +811,51 @@ impl Policy {
         self.direct.iter().any(|&(a, b)| a <= ip && ip <= b)
     }
 
+    #[cfg(test)]
     pub async fn decide(&self, host: &str) -> Way {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            return match ip {
-                IpAddr::V6(_) => self.ipv6.clone().unwrap_or(Way::Proxy),
+        self.decide_detail(host, false).await.0
+    }
+
+    /// Returns the route together with the rule (or built-in reason) that
+    /// produced it, so status/names/preview can explain the decision.
+    pub async fn decide_detail(&self, host: &str, record: bool) -> (Way, String) {
+        let host = host.trim().trim_end_matches('.');
+        let (way, by) = if let Ok(ip) = host.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V6(_) => match self.ipv6.clone().unwrap_or(Way::Proxy) {
+                    Way::Direct => (Way::Direct, "IPv6 直连".to_owned()),
+                    Way::Block => (Way::Block, "IPv6 拦截".to_owned()),
+                    other => (other, "IPv6 默认出口".to_owned()),
+                },
                 IpAddr::V4(ip) => {
-                    if let Some(way) = self.rules.match_ip(ip) {
-                        return way;
-                    }
-                    if self.in_direct(ip) || (self.domestic && is_cn(ip)) {
-                        Way::Direct
+                    if let Some(matched) = self.rules.lookup_ip(ip) {
+                        (matched.way.clone(), matched.rule.clone())
+                    } else if self.in_direct(ip) {
+                        (Way::Direct, "直连网段".to_owned())
+                    } else if self.domestic && is_cn(ip) {
+                        (Way::Direct, "国内直连".to_owned())
                     } else {
-                        Way::Proxy
+                        (Way::Proxy, "默认出口".to_owned())
                     }
                 }
-            };
-        }
-        if let Some(way) = self.rules.match_name(host) {
-            return way.clone();
-        }
-        if self.domestic
+            }
+        } else if let Some(matched) = self.rules.lookup_name(host) {
+            (matched.way.clone(), matched.rule.clone())
+        } else if self.domestic
             && self.names_auto
             && let Some(ips) = self.resolve_domestic(host).await
             && ips
                 .iter()
                 .any(|ip| matches!(ip, IpAddr::V4(v4) if is_cn(*v4)))
         {
-            return Way::Direct;
+            (Way::Direct, "国内直连".to_owned())
+        } else {
+            (Way::Proxy, "默认出口".to_owned())
+        };
+        if record {
+            self.record(host, &way, &by);
         }
-        Way::Proxy
+        (way, by)
     }
 
     pub async fn resolve_domestic(&self, host: &str) -> DnsAnswer {
@@ -806,6 +986,27 @@ async fn query_tcp(
     tokio::time::timeout(Duration::from_millis(2800), work)
         .await
         .map_err(|_| "DNS timeout")?
+}
+
+pub(crate) fn iso_time(at: SystemTime) -> String {
+    let secs = at
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(test)]
