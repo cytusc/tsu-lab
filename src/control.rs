@@ -119,10 +119,7 @@ async fn preview(
         policy::Way::Direct => ("direct", None),
         policy::Way::Block => ("block", None),
         policy::Way::Proxy => ("proxy", s.current().map(|node| node.name.clone())),
-        policy::Way::Lane(lane) => (
-            lane.as_str(),
-            a.effective_lanes().get(lane).cloned(),
-        ),
+        policy::Way::Lane(lane) => (lane.as_str(), a.effective_lanes().get(lane).cloned()),
     };
     let running = exit
         .as_ref()
@@ -591,8 +588,11 @@ mod tests {
             "socks5://127.0.0.1:15200#second".to_owned(),
         ])
         .unwrap();
-        let doc = "[route]\nrules=[]\n[lanes]\nwork='fixture'\n".parse().unwrap();
-        let policy = Arc::new(policy::Policy::load(&doc, &nodes, std::path::Path::new(".")).unwrap());
+        let doc = "[route]\nrules=[]\n[lanes]\nwork='fixture'\n"
+            .parse()
+            .unwrap();
+        let policy =
+            Arc::new(policy::Policy::load(&doc, &nodes, std::path::Path::new(".")).unwrap());
         let state = State {
             active: "fixture".into(),
             nodes,

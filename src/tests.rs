@@ -114,6 +114,29 @@ async fn managed_aliases_are_checked_and_preserved() {
 }
 
 #[tokio::test]
+async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
+    let entries = vec![
+        "tsubasa://fixture@127.0.0.1:443#A".to_owned(),
+        "tsubasa://fixture@localhost:443#B".to_owned(),
+        "tsubasa://fixture@missing.invalid:443#C".to_owned(),
+    ];
+    let pinned = crate::nodes::pin_nodes(crate::nodes::parse(&entries).unwrap(), |node| {
+        node.name != "C"
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pinned
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    assert_eq!(pinned[0].server, "127.0.0.1:443");
+    assert_eq!(pinned[1].server, "127.0.0.1:443");
+}
+
+#[tokio::test]
 async fn five_outbounds() {
     let id = "00112233-4455-4677-8899-aabbccddeeff";
     let ws = json!({"ps":"web","add":"example.org","port":"443","net":"ws","tls":"tls","id":id,"aid":"0","scy":"auto","alpn":"http/1.1","path":"/socket","host":"example.org","sni":"example.org"});

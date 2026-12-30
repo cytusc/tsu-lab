@@ -192,10 +192,7 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
                 &[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]
             };
             write.write_all(reply).await?;
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                reason,
-            ));
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reason));
         }
     };
     let reply: &[u8] = if http {

@@ -27,6 +27,80 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 // Match the node limit used by TSUI when importing subscriptions.
 const MAX_NODES: usize = 4096;
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
+const DNS_RESOLVE_CONCURRENCY: usize = 32;
+
+/// Resolves domain endpoints concurrently and pins them before managed TUN
+/// starts. Optional nodes that fail DNS are dropped; required nodes fail the
+/// startup with a concrete error. Node order is preserved for TSUI indices.
+pub async fn pin_nodes(
+    nodes: Vec<Arc<Node>>,
+    required: impl Fn(&Node) -> bool,
+) -> Result<Vec<Arc<Node>>> {
+    let mut hosts: Vec<String> = Vec::new();
+    for node in &nodes {
+        if let Some(host) = node
+            .endpoint_spec
+            .as_ref()
+            .and_then(|value| value["server"].as_str())
+            && !hosts.iter().any(|seen| seen == host)
+        {
+            hosts.push(host.to_owned());
+        }
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(DNS_RESOLVE_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for host in hosts {
+        let semaphore = semaphore.clone();
+        tasks.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return (host, Err("node DNS failed"));
+            };
+            let lookup = tokio::time::timeout(DNS_RESOLVE_TIMEOUT, async {
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|_| "node DNS failed")?
+                    .find(|address| address.is_ipv4())
+                    .map(|address| address.ip())
+                    .ok_or("node has no IPv4 address")
+            })
+            .await;
+            let result = match lookup {
+                Ok(result) => result,
+                Err(_) => Err("node DNS timeout"),
+            };
+            (host, result)
+        });
+    }
+    let mut resolved: HashMap<String, Result<std::net::IpAddr>> = HashMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        let (host, result) = joined.map_err(|_| "node DNS task failed")?;
+        resolved.insert(host, result);
+    }
+    let mut available = Vec::with_capacity(nodes.len());
+    for mut node in nodes {
+        let host = node
+            .endpoint_spec
+            .as_ref()
+            .and_then(|value| value["server"].as_str())
+            .map(str::to_owned);
+        let result = match host {
+            None => Arc::get_mut(&mut node).ok_or("shared node")?.pin().await,
+            Some(host) => match resolved.get(&host) {
+                Some(Ok(ip)) => Arc::get_mut(&mut node).ok_or("shared node")?.pin_to(*ip),
+                Some(Err(error)) => Err(*error),
+                None => Err("node DNS failed"),
+            },
+        };
+        match result {
+            Ok(()) => available.push(node),
+            Err("node DNS failed" | "node has no IPv4 address" | "node DNS timeout")
+                if !required(&node) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(available)
+}
 
 pub fn io_failure(error: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -783,16 +857,27 @@ pub enum UdpTarget {
 
 impl Node {
     pub async fn pin(&mut self) -> Result<()> {
-        let Some(mut v) = self.endpoint_spec.take() else {
+        let Some(v) = self.endpoint_spec.take() else {
             return Ok(());
         };
-        let host = v["server"].clone();
         let addr = tokio::net::lookup_host(&self.server)
             .await
             .map_err(|_| "node DNS failed")?
             .find(|a| a.is_ipv4())
             .ok_or("node has no IPv4 address")?;
-        v["server"] = json!(addr.ip());
+        self.apply_pin(v, addr.ip())
+    }
+
+    pub fn pin_to(&mut self, ip: std::net::IpAddr) -> Result<()> {
+        let Some(v) = self.endpoint_spec.take() else {
+            return Ok(());
+        };
+        self.apply_pin(v, ip)
+    }
+
+    fn apply_pin(&mut self, mut v: Value, ip: std::net::IpAddr) -> Result<()> {
+        let host = v["server"].clone();
+        v["server"] = json!(ip);
         let key = if matches!(self.kind.as_str(), "vless" | "vmess") {
             "servername"
         } else {

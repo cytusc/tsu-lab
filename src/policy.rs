@@ -689,8 +689,16 @@ impl Policy {
                     return None;
                 }
                 seen.insert(host.to_ascii_lowercase());
-                let kind = if ips.first().is_some_and(IpAddr::is_ipv6) { "AAAA" } else { "A" };
-                let by = if exit.is_some() { "隧道 DNS" } else { "本地 DNS" };
+                let kind = if ips.first().is_some_and(IpAddr::is_ipv6) {
+                    "AAAA"
+                } else {
+                    "A"
+                };
+                let by = if exit.is_some() {
+                    "隧道 DNS"
+                } else {
+                    "本地 DNS"
+                };
                 let now = SystemTime::now();
                 let at_text = iso_time(now.checked_sub(at.elapsed()).unwrap_or(now));
                 Some((
@@ -778,7 +786,10 @@ impl Policy {
             && front.verdict == verdict
             && front.lane == lane
             && front.by == by
-            && front.at.elapsed().map_or(true, |d| d < Duration::from_secs(60))
+            && front
+                .at
+                .elapsed()
+                .map_or(true, |d| d < Duration::from_secs(60))
         {
             front.count = front.count.saturating_add(1);
             front.at = now;

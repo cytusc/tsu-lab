@@ -179,6 +179,25 @@ impl Plan {
         doc: &toml_edit::DocumentMut,
         policy: &crate::policy::Policy,
     ) -> Result<Self> {
+        Self::build(name, state, doc, policy, false)
+    }
+
+    pub fn preflight(
+        name: &str,
+        state: &State,
+        doc: &toml_edit::DocumentMut,
+        policy: &crate::policy::Policy,
+    ) -> Result<Self> {
+        Self::build(name, state, doc, policy, true)
+    }
+
+    fn build(
+        name: &str,
+        state: &State,
+        doc: &toml_edit::DocumentMut,
+        policy: &crate::policy::Policy,
+        preflight: bool,
+    ) -> Result<Self> {
         verify_wintun()?;
         if !state.current().is_some_and(|n| n.udp_capable()) {
             return Err("selected outbound does not support UDP");
@@ -211,10 +230,11 @@ impl Plan {
             return Err("direct route or endpoint overlaps virtual network");
         }
         for node in &state.nodes {
-            let addr = node
-                .server
-                .parse::<SocketAddrV4>()
-                .map_err(|_| "managed TUN requires IPv4 endpoints")?;
+            let addr = match node.server.parse::<SocketAddrV4>() {
+                Ok(addr) => addr,
+                Err(_) if preflight => continue,
+                Err(_) => return Err("managed TUN requires IPv4 endpoints"),
+            };
             if tun.contains(*addr.ip()) {
                 return Err("node overlaps TUN subnet");
             }

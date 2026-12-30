@@ -83,7 +83,12 @@ impl Kernel {
         let mut lanes: std::collections::BTreeMap<String, String> = self
             .policy
             .as_ref()
-            .map(|p| p.lanes().iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map(|p| {
+                p.lanes()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         for (lane, exit) in self.lane_overrides.read().unwrap().iter() {
             if let Some(slot) = lanes.get_mut(lane) {
@@ -392,24 +397,13 @@ async fn launch() -> Result<()> {
             .unwrap_or(config_dir)
     };
     let policy = Arc::new(policy::Policy::load(&doc, &state.nodes, &list_dir)?);
-    if tun && !check {
-        tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            let mut available = Vec::with_capacity(state.nodes.len());
-            for mut node in std::mem::take(&mut state.nodes) {
-                let required = !managed
-                    || node.name == state.active
-                    || policy.lanes().values().any(|name| *name == node.name);
-                match Arc::get_mut(&mut node).ok_or("shared node")?.pin().await {
-                    Ok(()) => available.push(node),
-                    Err("node DNS failed" | "node has no IPv4 address") if !required => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            state.nodes = available;
-            Ok::<_, &'static str>(())
+    if tun && !check && !preflight {
+        let active = state.active.clone();
+        let lanes: Vec<String> = policy.lanes().values().cloned().collect();
+        state.nodes = nodes::pin_nodes(std::mem::take(&mut state.nodes), |node| {
+            !managed || node.name == active || lanes.iter().any(|name| name == &node.name)
         })
-        .await
-        .map_err(|_| "node DNS timeout")??;
+        .await?;
     }
     if managed && !check && !preflight {
         // TSUI sends the byte only after assigning the child to its Job.
@@ -420,7 +414,11 @@ async fn launch() -> Result<()> {
         }
     }
     let plan = if managed && !check {
-        let plan = managed::Plan::new(tun_name, &state, &doc, &policy)?;
+        let plan = if preflight {
+            managed::Plan::preflight(tun_name, &state, &doc, &policy)?
+        } else {
+            managed::Plan::new(tun_name, &state, &doc, &policy)?
+        };
         plan.apply(if preflight { "check" } else { "create" })
             .await?;
         if preflight {
