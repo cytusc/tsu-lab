@@ -815,7 +815,7 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
     let engine = if kind == "tsubasa" {
         Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
     } else {
-        if v.get("udp").is_none() && v["flow"] != "xtls-rprx-vision" {
+        if v.get("udp").is_none() {
             v["udp"] = json!(true);
         }
         v["name"] = json!(name);
@@ -1093,6 +1093,16 @@ mod uri_spec_tests {
         assert_eq!(v["network"], "ws");
         assert_eq!(v["ws-opts"]["path"], "/ws");
         assert_eq!(v["ws-opts"]["headers"]["Host"], "example.org");
+    }
+
+    #[test]
+    fn vision_node_reports_udp_capable_with_mux() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let nodes = crate::nodes::parse(&[format!(
+            "vless://00112233-4455-4677-8899-aabbccddeeff@example.org:443?security=reality&type=tcp&flow=xtls-rprx-vision&sni=example.org&pbk={key}&sid=01&fp=chrome#vision"
+        )])
+        .unwrap();
+        assert!(nodes[0].udp_capable());
     }
 
     #[test]

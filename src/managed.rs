@@ -199,9 +199,6 @@ impl Plan {
         preflight: bool,
     ) -> Result<Self> {
         verify_wintun()?;
-        if !state.current().is_some_and(|n| n.udp_capable()) {
-            return Err("selected outbound does not support UDP");
-        }
         let name = if name.is_empty() { "TsuLab" } else { name };
         if name.encode_utf16().count() > 128 || name.chars().any(char::is_control) {
             return Err("invalid TUN name");

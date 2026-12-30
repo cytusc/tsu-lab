@@ -39,7 +39,7 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
         .iter()
         .map(|(name, exit)| {
             let node = s.nodes.iter().find(|n| &n.name == exit);
-            let closed = node.is_none() || (a.tun && node.is_some_and(|n| !n.udp_capable()));
+            let closed = node.is_none();
             json!({
                 "name": name,
                 "exit": exit,
@@ -378,11 +378,8 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
             return Code::NOT_FOUND;
         }
         let s = a.state.read().await;
-        let Some(node) = s.nodes.iter().find(|n| n.name == *name) else {
+        if !s.nodes.iter().any(|n| n.name == *name) {
             return Code::NOT_FOUND;
-        };
-        if a.tun && !node.udp_capable() {
-            return Code::NOT_IMPLEMENTED;
         }
         drop(s);
         let old = a.effective_lanes().get(lane).cloned();
@@ -399,9 +396,6 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
     let mut s = a.state.write().await;
     if !s.nodes.iter().any(|n| n.name == *name) {
         return Code::NOT_FOUND;
-    }
-    if a.tun && s.nodes.iter().any(|n| n.name == *name && !n.udp_capable()) {
-        return Code::NOT_IMPLEMENTED;
     }
     let old = std::mem::replace(&mut s.active, name.clone());
     drop(s);
