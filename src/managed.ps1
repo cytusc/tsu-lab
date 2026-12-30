@@ -45,12 +45,6 @@ $physicalIp = (Get-NetIPAddress -InterfaceIndex $physical -AddressFamily IPv4 |
     Select-Object -First 1).IPAddress
 if (!$physicalIp -or !$physicalGateway) { exit 11 }
 $dnsChanged = $false
-function Get-Mask([int]$bits) {
-    $mask = [uint32](([uint64]4294967295 -shl (32 - $bits)) -band [uint64]4294967295)
-    $octets = [BitConverter]::GetBytes($mask)
-    [Array]::Reverse($octets)
-    return [string]::Join('.', $octets)
-}
 $originalDns = (Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4).ServerAddresses
 try {
     # tun2proxy creates the adapter with its built-in address; replace it with the configured tun-addr.
@@ -66,29 +60,23 @@ try {
     $dnsServer = $gateway
     Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses $dnsServer
     $dnsChanged = $true
-    if (!$env:TSULAB_PREFIXES) { exit 15 }
-    $prefixes = $env:TSULAB_PREFIXES.Split(',')
-    foreach ($prefix in $prefixes) {
-        $parts = $prefix.Split('/')
-        if ($parts.Count -ne 2) { exit 15 }
-        $addr = $parts[0]
-        $mask = Get-Mask ([int]$parts[1])
-        & "$env:SystemRoot\System32\route.exe" ADD $addr MASK $mask $gateway METRIC 1 IF $i | Out-Null
-        if ($LASTEXITCODE -ne 0) { exit 15 }
-    }
+    # The parent installs and verifies IPv4 routes on this transient interface.
+    [Console]::Out.WriteLine("routes $i")
+    [Console]::Out.Flush()
+    if ([Console]::In.ReadLine() -ne 'installed') { exit 15 }
     if ($env:TSULAB_IPV6 -in @('block', 'proxy')) {
         New-NetIPAddress -InterfaceIndex $i -IPAddress 'fd00:dead:beef::1' -PrefixLength 64 -ErrorAction SilentlyContinue | Out-Null
         New-NetRoute -InterfaceIndex $i -DestinationPrefix '::/0' -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
     }
-    $routes = (Get-NetRoute -InterfaceIndex $i -NextHop $gateway -PolicyStore ActiveStore).DestinationPrefix
-    foreach ($prefix in $prefixes) { if ($routes -notcontains $prefix) { exit 15 } }
-    if ($env:TSULAB_PEERS) {
-        foreach ($ip in $env:TSULAB_PEERS.Split(',')) {
-            if (!(Find-NetRoute -RemoteIPAddress $ip | Where-Object { $_.IPAddress -and $_.InterfaceIndex -ne $i })) { exit 16 }
-        }
-    }
     if ((Get-DnsClientServerAddress -InterfaceIndex $i -AddressFamily IPv4).ServerAddresses -notcontains $dnsServer) { exit 17 }
-    if (!(Get-NetIPAddress -InterfaceIndex $i -IPAddress $tunIp -AddressState Preferred -ErrorAction SilentlyContinue)) { exit 14 }
+    # Windows may still be checking the new address for duplicates.
+    for ($attempt = 0; $attempt -lt 30; $attempt++) {
+        $address = Get-NetIPAddress -InterfaceIndex $i -IPAddress $tunIp -ErrorAction SilentlyContinue
+        if ($address.AddressState -eq 'Preferred') { break }
+        if ($address.AddressState -eq 'Duplicate') { exit 14 }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($address.AddressState -ne 'Preferred') { exit 14 }
     $answer = Resolve-DnsName 'tsulab-check.invalid.' -Type A -Server $dnsServer -DnsOnly -QuickTimeout
     if (!($answer | Where-Object { $_.IPAddress -match '^198\.(18|19)\.' })) { exit 17 }
     [Console]::Out.WriteLine("ready $physical $physicalIp $physicalGateway")

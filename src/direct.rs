@@ -184,7 +184,11 @@ pub async fn udp(app: &crate::Kernel, host: &str, port: u16) -> io::Result<tokio
 }
 
 #[cfg(windows)]
-async fn bound_tcp(egress: Egress, ip: Ipv4Addr, port: u16) -> io::Result<tokio::net::TcpStream> {
+pub(crate) async fn bound_tcp(
+    egress: Egress,
+    ip: Ipv4Addr,
+    port: u16,
+) -> io::Result<tokio::net::TcpStream> {
     use std::os::windows::io::AsRawSocket;
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.bind(SocketAddr::new(egress.local_ip.into(), 0))?;
@@ -199,7 +203,7 @@ async fn bound_tcp(egress: Egress, ip: Ipv4Addr, port: u16) -> io::Result<tokio:
 }
 
 #[cfg(not(windows))]
-async fn bound_tcp(
+pub(crate) async fn bound_tcp(
     _egress: Egress,
     _ip: Ipv4Addr,
     _port: u16,

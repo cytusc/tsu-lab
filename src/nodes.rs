@@ -16,6 +16,7 @@ pub enum Engine {
 pub struct Node {
     pub name: String,
     pub source_name: String,
+    pub managed_index: Option<usize>,
     pub connection_id: [u8; 32],
     pub server: String,
     pub kind: String,
@@ -23,6 +24,9 @@ pub struct Node {
     endpoint_spec: Option<Value>,
 }
 type Result<T> = std::result::Result<T, &'static str>;
+
+// Match the node limit used by TSUI when importing subscriptions.
+const MAX_NODES: usize = 4096;
 
 pub fn io_failure(error: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -110,7 +114,7 @@ pub fn links(body: &str) -> Result<Vec<String>> {
         .filter(|s| !s.is_empty() && !s.starts_with('#'))
         .map(str::to_owned)
         .collect();
-    if v.is_empty() || v.len() > 512 || v.iter().any(|s| s.len() > 16384) {
+    if v.is_empty() || v.len() > MAX_NODES || v.iter().any(|s| s.len() > 16384) {
         return Err("invalid collection size");
     }
     Ok(v)
@@ -497,7 +501,7 @@ fn managed_node(entry: &str) -> Result<Arc<Node>> {
 }
 
 pub fn managed(entries: &[String], names: &[String]) -> Result<Vec<Arc<Node>>> {
-    if entries.is_empty() || entries.len() > 512 || entries.len() != names.len() {
+    if entries.is_empty() || entries.len() > MAX_NODES || entries.len() != names.len() {
         return Err("invalid managed collection");
     }
     entries
@@ -535,7 +539,7 @@ pub fn inspect() -> Result<()> {
             .map_err(|_| "invalid subscription YAML")?
             .proxies
             .ok_or("missing proxies")?;
-        if proxies.len() > 512 {
+        if proxies.len() > MAX_NODES {
             return Err("too many entries");
         }
         let entries: Vec<_> = proxies
@@ -547,7 +551,7 @@ pub fn inspect() -> Result<()> {
         return Ok(());
     }
     let entries: Vec<String> = serde_json::from_str(&input).map_err(|_| "invalid request")?;
-    if entries.len() > 512 {
+    if entries.len() > MAX_NODES {
         return Err("too many entries");
     }
     let result: Vec<_> = entries
@@ -664,7 +668,7 @@ fn parse_specs(
     specs: impl ExactSizeIterator<Item = Result<Value>>,
     skip_invalid: bool,
 ) -> Result<Vec<Arc<Node>>> {
-    if specs.len() == 0 || specs.len() > 512 {
+    if specs.len() == 0 || specs.len() > MAX_NODES {
         return Err("invalid node count");
     }
     let mut nodes = Vec::new();
@@ -764,6 +768,7 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
     Ok(Node {
         name,
         source_name,
+        managed_index: None,
         connection_id,
         kind,
         server,

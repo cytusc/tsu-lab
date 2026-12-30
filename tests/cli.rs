@@ -29,6 +29,68 @@ fn managed_adapter_is_check_only() {
 }
 
 #[test]
+fn managed_adapter_skips_unselected_ipv6_nodes() {
+    let path = std::env::temp_dir().join(format!("tsulab-{}-ipv6.toml", std::process::id()));
+    let raw = r#"
+mode = "adapter"
+managed-adapter = true
+nodes = ["tsubasa://fixture@[::1]:443", "tsubasa://fixture@127.0.0.1:443"]
+managed-names = ["fixture-v6", "fixture-v4"]
+"#;
+    let check = |raw: &str| {
+        std::fs::write(&path, raw).unwrap();
+        kernel()
+            .arg("--config")
+            .arg(&path)
+            .arg("--check")
+            .output()
+            .unwrap()
+    };
+    let mixed = check(raw);
+    let selected_v6 = check(&format!("{raw}active = \"fixture-v6\"\n"));
+    let proxy = check(&raw.replace("\"adapter\"\nmanaged-adapter = true", "\"proxy\""));
+    std::fs::remove_file(path).unwrap();
+    assert!(mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stdout).contains("\"tsubasa\": 1"));
+    assert!(!selected_v6.status.success());
+    assert!(String::from_utf8_lossy(&selected_v6.stderr).contains("active node requires an IPv4"));
+    assert!(proxy.status.success());
+    assert!(String::from_utf8_lossy(&proxy.stdout).contains("\"tsubasa\": 2"));
+}
+
+#[test]
+fn tsui_managed_config_accepts_large_mixed_subscription() {
+    let path = std::env::temp_dir().join(format!("tsulab-{}-large.toml", std::process::id()));
+    let names: Vec<_> = (0..4096).map(|i| format!("fixture-{i}")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let scheme = if i % 2 == 0 { "tsubasa" } else { "trojan" };
+            format!("{scheme}://fixture@127.0.0.1:443#{name}")
+        })
+        .collect();
+    let raw = format!(
+        "mode = \"proxy\"\nactive = \"fixture-4095\"\nnodes = {}\nmanaged-names = {}\n",
+        serde_json::to_string(&entries).unwrap(),
+        serde_json::to_string(&names).unwrap(),
+    );
+    std::fs::write(&path, raw).unwrap();
+    let output = kernel()
+        .arg("--config")
+        .arg(&path)
+        .arg("--check")
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn tsui_config_check() {
     let output = kernel()
         .args(["-config", "example.toml", "--check"])

@@ -253,7 +253,7 @@ async fn launch() -> Result<()> {
     if managed && !subscription.is_empty() {
         return Err("managed TUN requires projected nodes");
     }
-    let nodes = if !subscription.is_empty() {
+    let mut nodes = if !subscription.is_empty() {
         if check {
             subscription_url(&subscription)?;
             println!(
@@ -282,6 +282,23 @@ async fn launch() -> Result<()> {
             nodes::parse(&entries)?
         }
     };
+    if managed {
+        let is_ipv6 = |node: &Arc<Node>| node.server.parse::<std::net::SocketAddrV6>().is_ok();
+        if nodes
+            .iter()
+            .any(|node| node.name == active && is_ipv6(node))
+        {
+            return Err("managed TUN active node requires an IPv4 endpoint");
+        }
+        // TSUI probes by position in the original projected list.
+        for (index, node) in nodes.iter_mut().enumerate() {
+            Arc::get_mut(node).ok_or("shared node")?.managed_index = Some(index);
+        }
+        nodes.retain(|node| !is_ipv6(node));
+        if nodes.is_empty() {
+            return Err("managed TUN has no IPv4-capable nodes");
+        }
+    }
     let active = if active.is_empty() {
         nodes[0].name.clone()
     } else {
@@ -314,9 +331,18 @@ async fn launch() -> Result<()> {
     let policy = Arc::new(policy::Policy::load(&doc, &state.nodes, &list_dir)?);
     if tun && !check {
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            for node in &mut state.nodes {
-                Arc::get_mut(node).ok_or("shared node")?.pin().await?;
+            let mut available = Vec::with_capacity(state.nodes.len());
+            for mut node in std::mem::take(&mut state.nodes) {
+                let required = !managed
+                    || node.name == state.active
+                    || policy.lanes().values().any(|name| *name == node.name);
+                match Arc::get_mut(&mut node).ok_or("shared node")?.pin().await {
+                    Ok(()) => available.push(node),
+                    Err("node DNS failed" | "node has no IPv4 address") if !required => continue,
+                    Err(error) => return Err(error),
+                }
             }
+            state.nodes = available;
             Ok::<_, &'static str>(())
         })
         .await

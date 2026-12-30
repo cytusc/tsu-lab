@@ -62,7 +62,8 @@ curl.exe -X POST http://127.0.0.1:19361/subscription
 `GET /subscription` 保留 `url`、`nodes`、`updated`，并提供 `configured`、`effective_nodes`、`refreshing`、`last_result`、`active_valid`。`updated` 是本进程最近一次成功 POST 刷新的 Unix 秒字符串，首次刷新成功前为空。`last_result` 为 `null`、`success` 或 `failed`。并发或 adapter 模式的 `409` 不覆盖上次结果。接口仅报告是否配置订阅。
 
 - `/healthz` 报告控制服务存活。`/status` 提供版本、节点、流量及活动和累计连接数。`/connections` 包含仍在转发的连接，换节点前的连接可以继续结束。`/config/fields` 报告生效的运行模式和配置字段。
-- `GET /probe?index=0` 按零基序号探测，默认对 Tsubasa 和 Hysteria2 使用协议拨号，其他节点检查 TCP。加 `&protocol=true` 可对指定节点执行到 `example.com:443` 的协议拨号。探测限时 3 秒，`error` 返回固定错误类别或 `null`。成功表示拨号返回，实际 HTTPS 载荷需单独验证。
+- `GET /probe?index=0` 和 `/nodes` 默认使用 URLTest。通过被测节点请求 `https://www.gstatic.com/generate_204`，验证 TLS 证书并读到完整的 HTTP 204 响应头才算成功，不跟随重定向。总超时为 3 秒。`/probe` 返回小数毫秒 `rtt_ms` 和微秒 `rtt_us`。测试目标不可达时，该结果不能代表所有网站的可用性。
+- `GET /probe?index=0&payload=tcp` 只测 TCP 建连，受管 TUN 下绑定物理出口。`&protocol=true` 单独测试到 `example.com:443` 的协议拨号。显式 `payload` 优先。
 - `GET /probe?index=0&payload=dns` 通过该节点向 `8.8.8.8:53` 发送一次 TCP DNS 查询，要求收到与 `example.com` 匹配的 A 记录。该模式优先于 `protocol=true`，不读取 DNS 缓存。出口限制 TCP 53 时也会失败。
 - `[names]` 的 `enabled = false` 会关闭自动国内域名判断和代理出口的预解析，域名传给出站处理。显式直连仍需解析。开启时，同一出口的同名并发查询共享结果，切换到不同出口后独立解析。
 - `/nodes` 对 TCP 出站测试到服务器的 TCP 连接。Hysteria2 和 Tsubasa 尝试打开到 `example.com:443` 的流。此结果用于观察节点连接情况，完整目标接入需要独立互通验证。

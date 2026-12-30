@@ -58,22 +58,167 @@ async fn fields(Shared(a): Shared<App>) -> Json<Value> {
         json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":lanes,"names_enabled":names_enabled}),
     )
 }
+async fn preview(
+    Shared(a): Shared<App>,
+    Query(query): Query<HashMap<String, String>>,
+) -> std::result::Result<Json<Value>, Code> {
+    let host = query
+        .get("addr")
+        .map(|host| host.trim().trim_end_matches('.'))
+        .filter(|host| host.parse::<std::net::IpAddr>().is_ok() || policy::valid_name(host))
+        .ok_or(Code::BAD_REQUEST)?;
+    let way = match &a.policy {
+        Some(policy) => policy.decide(host).await,
+        None => policy::Way::Proxy,
+    };
+    let s = a.state.read().await;
+    let (target, exit) = match &way {
+        policy::Way::Direct => ("direct", None),
+        policy::Way::Block => ("block", None),
+        policy::Way::Proxy => ("proxy", s.current().map(|node| node.name.clone())),
+        policy::Way::Lane(lane) => (
+            lane.as_str(),
+            a.policy
+                .as_ref()
+                .and_then(|policy| policy.lanes().get(lane))
+                .cloned(),
+        ),
+    };
+    let running = exit
+        .as_ref()
+        .filter(|name| s.nodes.iter().any(|node| node.name == **name));
+    Ok(Json(
+        json!({"address":host,"rule":"","target":target,"group":target,"configured":exit,"running":running,"dns":null,"caveat":null,"lines":[],"row":null}),
+    ))
+}
+
 enum Probe {
     Default,
+    Tcp,
     Protocol,
     Dns,
 }
 
-async fn measure(n: &Node, mode: Probe) -> Value {
+fn probe_address(
+    app: &Kernel,
+    ip: std::net::Ipv4Addr,
+    egress: Option<direct::Egress>,
+) -> (&'static str, Option<&'static str>) {
+    let subnet = app.policy.as_ref().and_then(|p| p.tun_addr);
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        ("invalid", Some("无效测速地址"))
+    } else if ip.is_loopback() || egress.is_some_and(|e| e.local_ip == ip) {
+        ("local", Some("本机地址，不计入远端延迟"))
+    } else if matches!(ip.octets(), [198, 18 | 19, _, _]) || subnet.is_some_and(|t| t.contains(ip))
+    {
+        ("virtual", Some("虚拟地址，无法测量远端延迟"))
+    } else if ip.is_private() || ip.is_link_local() {
+        ("private", None)
+    } else {
+        ("external", None)
+    }
+}
+
+const TEST_HOST: &str = "www.gstatic.com";
+
+async fn url_test(n: &Node) -> Result<()> {
+    use meow_transport::tls::{TlsConfig, TlsLayer};
+    use tokio::io::AsyncWriteExt;
+
+    static TLS: std::sync::OnceLock<Result<TlsLayer>> = std::sync::OnceLock::new();
+    let tls = TLS
+        .get_or_init(|| {
+            let mut config = TlsConfig::new(TEST_HOST);
+            config.alpn.push("http/1.1".into());
+            TlsLayer::new(&config).map_err(|_| "URLTest TLS configuration failed")
+        })
+        .as_ref()
+        .map_err(|e| *e)?;
+    let stream = n.dial(TEST_HOST, 443).await?;
+    let mut stream = tls
+        .connect_typed(stream)
+        .await
+        .map_err(|_| "URLTest TLS handshake failed")?;
+    let request = format!(
+        "GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|_| "URLTest request failed")?;
+    stream.flush().await.map_err(|_| "URLTest request failed")?;
+    check_204(stream).await
+}
+
+async fn check_204(stream: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut input = BufReader::new(stream.take(16 * 1024));
+    let mut line = Vec::new();
+    let mut status = true;
+    loop {
+        line.clear();
+        input
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "URLTest response failed")?;
+        let line = line
+            .strip_suffix(b"\r\n")
+            .ok_or("URLTest incomplete response")?;
+        if status {
+            if !line.starts_with(b"HTTP/1.1 204 ") && !line.starts_with(b"HTTP/1.0 204 ") {
+                return Err("URLTest expected HTTP 204");
+            }
+            status = false;
+        } else if line.is_empty() {
+            return Ok(());
+        } else if !line.contains(&b':') {
+            return Err("URLTest malformed header");
+        }
+    }
+}
+
+async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
     let start = std::time::Instant::now();
-    let use_protocol =
-        matches!(mode, Probe::Protocol) || matches!(n.kind.as_str(), "tsubasa" | "hysteria2");
+    let url = matches!(mode, Probe::Default);
+    let use_protocol = matches!(mode, Probe::Protocol);
     let dns = matches!(mode, Probe::Dns);
+    let tcp = matches!(mode, Probe::Tcp);
+    let mut address_kind = None;
+    let mut interface_index = None;
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         if dns {
             policy::probe_dns(n).await
         } else if use_protocol {
             n.dial("example.com", 443).await.map(drop)
+        } else if url && !app.tun {
+            url_test(n).await
+        } else if app.tun {
+            // TUN startup has already resolved the endpoint. Never re-resolve via virtual DNS.
+            let addr = n
+                .server
+                .parse::<std::net::SocketAddrV4>()
+                .map_err(|_| "probe requires a pinned IPv4 endpoint")?;
+            let ip = *addr.ip();
+            let egress = *app.egress.read().unwrap();
+            let (kind, reason) = probe_address(app, ip, egress);
+            address_kind = Some(kind);
+            if let Some(reason) = reason {
+                return Err(reason);
+            }
+            if url {
+                return url_test(n).await;
+            }
+            let egress = egress
+                .filter(|e| {
+                    e.if_index != 0 && (n.managed_index.is_none() || !e.local_ip.is_unspecified())
+                })
+                .ok_or("物理网卡未就绪")?;
+            interface_index = Some(egress.if_index);
+            direct::bound_tcp(egress, ip, addr.port())
+                .await
+                .map(drop)
+                .map_err(|error| nodes::io_failure(&error))
         } else {
             tokio::net::TcpStream::connect(&n.server)
                 .await
@@ -83,17 +228,35 @@ async fn measure(n: &Node, mode: Probe) -> Value {
     })
     .await
     .unwrap_or(Err("probe timeout"));
+    let elapsed = start.elapsed();
     let ok = result.is_ok();
     let method = if dns {
         "DNS"
     } else if use_protocol {
         "协议"
+    } else if url {
+        "URLTest"
     } else {
         "TCP"
     };
-    json!({"name":n.name,"transport":n.kind,"ok":ok,"method":method,
+    let mut item = json!({"name":n.name,"transport":n.kind,"ok":ok,"method":method,
         "timeout":matches!(result, Err("probe timeout" | "dial timeout" | "handshake timeout" | "DNS timeout")),
-        "error":result.err(),"rtt_ms":if ok{Some(start.elapsed().as_millis().max(1))}else{None}})
+        "error":result.err(),"rtt_ms":if ok{Some(elapsed.as_millis().max(1))}else{None}});
+    if tcp || url {
+        if ok {
+            let micros = elapsed.as_micros();
+            item["rtt_us"] = json!(micros);
+            item["rtt_ms"] = json!(micros as f64 / 1000.0);
+        }
+        if app.tun {
+            item["address_kind"] = json!(address_kind);
+            item["interface_index"] = json!(interface_index);
+            if !ok && interface_index.is_none() {
+                item["reason"] = item["error"].clone();
+            }
+        }
+    }
+    item
 }
 
 async fn probe(
@@ -110,17 +273,22 @@ async fn probe(
         .read()
         .await
         .nodes
-        .get(index)
+        .iter()
+        .enumerate()
+        .find(|(position, node)| node.managed_index.unwrap_or(*position) == index)
+        .map(|(_, node)| node)
         .cloned()
         .ok_or(Code::NOT_FOUND)?;
     let _permit = LIMIT.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
     let mode = match q.get("payload").map(String::as_str) {
         Some("dns") => Probe::Dns,
+        Some("tcp") => Probe::Tcp,
+        Some("urltest") => Probe::Default,
         Some(_) => return Err(Code::BAD_REQUEST),
         None if q.get("protocol").is_some_and(|value| value == "true") => Probe::Protocol,
         None => Probe::Default,
     };
-    Ok(Json(measure(&node, mode).await))
+    Ok(Json(measure(&a, &node, mode).await))
 }
 
 async fn list(Shared(a): Shared<App>) -> Json<Value> {
@@ -130,10 +298,15 @@ async fn list(Shared(a): Shared<App>) -> Json<Value> {
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     for (i, n) in nodes.into_iter().enumerate() {
         let permits = permits.clone();
+        let app = a.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire().await.unwrap();
-            let mut item = measure(&n, Probe::Default).await;
+            let mut item = measure(&app, &n, Probe::Default).await;
             item["server"] = json!(n.server);
+            // The legacy node list consumes integer milliseconds.
+            if let Some(us) = item["rtt_us"].as_u64() {
+                item["rtt_ms"] = json!((us / 1000).max(1));
+            }
             if item["ok"] == false {
                 item["rtt_ms"] = json!(0);
             }
@@ -253,6 +426,7 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
         .route("/config/fields", get(fields))
         .route("/nodes", get(list))
         .route("/probe", get(probe))
+        .route("/preview", get(preview))
         .route("/switch", post(switch))
         .route("/subscription", get(subscription).post(reload))
         .route(
@@ -272,7 +446,10 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
             "/logs",
             get(|| async { Json(json!({"lines":[],"last":0})) }),
         )
-        .route("/names", get(|| async { Json(json!({"enabled":false})) }))
+        .route("/names", get(|Shared(a): Shared<App>| async move {
+            let policy = a.policy.as_ref();
+            Json(json!({"enabled":policy.is_some_and(|p| p.names_enabled),"recent":policy.map(|p| p.recent_names()).unwrap_or_default()}))
+        }))
         .route(
             "/quit",
             post(|Shared(a): Shared<App>| async move {
@@ -293,6 +470,103 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn preview_uses_kernel_policy() {
+        let mut kernel = crate::tests::direct_kernel();
+        let doc = "[route]\ndomestic='none'\nrules=['suffix,blocked.test,block', 'suffix,direct.test,direct']".parse().unwrap();
+        kernel.policy = Some(Arc::new(
+            policy::Policy::load(&doc, &[], std::path::Path::new(".")).unwrap(),
+        ));
+        let kernel = Arc::new(kernel);
+        for (host, expected) in [
+            ("a.blocked.test", "block"),
+            ("direct.test.", "direct"),
+            ("192.0.2.1", "proxy"),
+        ] {
+            let Json(value) = preview(
+                Shared(kernel.clone()),
+                Query(HashMap::from([("addr".into(), host.into())])),
+            )
+            .await
+            .unwrap();
+            assert_eq!(value["target"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn urltest_requires_complete_204_headers() {
+        check_204(&b"HTTP/1.1 204 No Content\r\nDate: test\r\n\r\n"[..])
+            .await
+            .unwrap();
+        for invalid in [
+            "HTTP/1.1 200 OK\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n",
+            "HTTP/1.1 2040 Invalid\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n",
+            "HTTP/1.1 204 No Content\r\ninvalid\r\n\r\n",
+        ] {
+            assert!(check_204(invalid.as_bytes()).await.is_err());
+        }
+        let large = format!("HTTP/1.1 204 OK\r\nX: {}\r\n\r\n", "x".repeat(16384));
+        assert!(check_204(large.as_bytes()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn default_urltest_uses_selected_proxy_and_rejects_plaintext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("socks5://{}#fixture", listener.local_addr().unwrap());
+        let nodes = nodes::parse(&[uri]).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            peer.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            peer.write_all(&[5, 0]).await.unwrap();
+            let mut header = [0; 5];
+            peer.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, [5, 1, 0, 3, TEST_HOST.len() as u8]);
+            let mut host = vec![0; TEST_HOST.len()];
+            peer.read_exact(&mut host).await.unwrap();
+            assert_eq!(host, TEST_HOST.as_bytes());
+            assert_eq!(peer.read_u16().await.unwrap(), 443);
+            peer.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
+                .await
+                .unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 22);
+            peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let app = crate::tests::direct_kernel();
+        let result = measure(&app, &nodes[0], Probe::Default).await;
+        assert_eq!(result["method"], "URLTest");
+        assert_eq!(result["error"], "URLTest TLS handshake failed");
+        assert_eq!(result["ok"], false);
+        assert!(result["rtt_ms"].is_null());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_probe_rejects_local_virtual_and_missing_egress() {
+        let mut app = crate::tests::direct_kernel();
+        app.tun = true;
+        for (host, kind) in [
+            ("127.0.0.1", "local"),
+            ("198.18.0.1", "virtual"),
+            ("198.19.255.255", "virtual"),
+            ("192.168.1.1", "private"),
+            ("192.0.2.1", "external"),
+        ] {
+            let nodes = nodes::parse(&[format!("socks5://{host}:443#fixture")]).unwrap();
+            let result = measure(&app, &nodes[0], Probe::Tcp).await;
+            assert_eq!(result["address_kind"], kind);
+            assert_eq!(result["ok"], false);
+            assert!(result["rtt_ms"].is_null() && result["rtt_us"].is_null());
+            assert!(result["reason"].is_string());
+        }
+    }
+
+    #[tokio::test]
     async fn protocol_probe_detects_socks_rejection_after_tcp_success() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -306,10 +580,13 @@ mod tests {
             assert_eq!(greeting, [5, 1, 0]);
             peer.write_all(&[5, 255]).await.unwrap();
         });
-        let tcp = measure(&nodes[0], Probe::Default).await;
+        let app = crate::tests::direct_kernel();
+        let tcp = measure(&app, &nodes[0], Probe::Tcp).await;
+        let micros = tcp["rtt_us"].as_u64().unwrap();
+        assert_eq!(tcp["rtt_ms"], micros as f64 / 1000.0);
         assert_eq!(tcp["ok"], true);
         assert!(tcp["error"].is_null());
-        let protocol = measure(&nodes[0], Probe::Protocol).await;
+        let protocol = measure(&app, &nodes[0], Probe::Protocol).await;
         assert_eq!(protocol["ok"], false);
         assert_eq!(protocol["error"], "proxy authentication failed");
         server.await.unwrap();

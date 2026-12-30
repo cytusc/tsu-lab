@@ -89,7 +89,7 @@ fn clean_name(s: &str) -> String {
     s.trim_matches('.').to_owned()
 }
 
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
         && s.split('.').all(|label| {
@@ -610,6 +610,29 @@ impl Policy {
         })
     }
 
+    pub fn recent_names(&self) -> Vec<serde_json::Value> {
+        if !self.names_enabled {
+            return Vec::new();
+        }
+        let mut recent = Vec::new();
+        for cache in [&self.cache, &self.direct_v6] {
+            let entries = cache.entries.lock().unwrap();
+            recent.extend(entries.iter().filter_map(|((exit, host), cell)| {
+                let (at, answer) = cell.get()?;
+                let ips = answer.as_ref()?;
+                let kind = if ips.first().is_some_and(IpAddr::is_ipv6) { "AAAA" } else { "A" };
+                let by = if exit.is_some() { "隧道 DNS" } else { "本地 DNS" };
+                Some((*at, serde_json::json!({"type":kind,"name":host,"verdict":"dns","by":by,"addrs":ips})))
+            }));
+        }
+        recent.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+        recent
+            .into_iter()
+            .take(100)
+            .map(|(_, value)| value)
+            .collect()
+    }
+
     pub fn dns(&self) -> &[Ipv4Addr] {
         &self.dns
     }
@@ -788,6 +811,21 @@ async fn query_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn names_reports_actual_cached_answers() {
+        let doc = "".parse().unwrap();
+        let policy = Policy::load(&doc, &[], Path::new(".")).unwrap();
+        let ip: IpAddr = "2001:db8::1".parse().unwrap();
+        policy
+            .cache
+            .lookup(Some([1; 32]), "fixture.test", async { Some(vec![ip]) })
+            .await;
+        let names = policy.recent_names();
+        assert_eq!(names[0]["type"], "AAAA");
+        assert_eq!(names[0]["name"], "fixture.test");
+        assert_eq!(names[0]["addrs"][0], "2001:db8::1");
+    }
 
     #[tokio::test]
     async fn ipv6_only_fallback_obeys_route_and_skips_dual_stack() {

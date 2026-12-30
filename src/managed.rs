@@ -74,10 +74,98 @@ fn verify_wintun() -> Result<()> {
     Err("Wintun requires Windows")
 }
 
+#[cfg(not(windows))]
+fn install_routes(_: &Plan, _: u32) -> Result<()> {
+    Err("Wintun requires Windows")
+}
+
+#[cfg(windows)]
+fn install_routes(plan: &Plan, index: u32) -> Result<()> {
+    // Windows SDK netioapi.h: MIB_IPFORWARD_ROW2 with IPv4 SOCKADDR_INET values.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Address {
+        family: u16,
+        port: u16,
+        ip: u32,
+        padding: [u32; 5],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Row {
+        luid: u64,
+        index: u32,
+        destination: Address,
+        prefix_length: u8,
+        next_hop: Address,
+        site_length: u8,
+        valid: u32,
+        preferred: u32,
+        metric: u32,
+        protocol: u32,
+        flags: [u8; 4],
+        age: u32,
+        origin: u32,
+    }
+    const _: () = assert!(std::mem::size_of::<Row>() == 104);
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn InitializeIpForwardEntry(row: *mut Row);
+        fn CreateIpForwardEntry2(row: *const Row) -> u32;
+        fn GetIpForwardEntry2(row: *mut Row) -> u32;
+        fn GetBestInterface(dest: u32, index: *mut u32) -> u32;
+    }
+    let install = |prefix: &String| -> Result<()> {
+        let (base, bits) = prefix.split_once('/').ok_or("invalid TUN prefix")?;
+        let ip = base.parse::<Ipv4Addr>().map_err(|_| "invalid TUN prefix")?;
+        let mut row = Row::default();
+        // All pointers are to stack-owned SDK rows, valid for the duration of each call.
+        unsafe { InitializeIpForwardEntry(&mut row) };
+        row.index = index;
+        row.destination.family = 2; // AF_INET
+        row.destination.ip = u32::from_ne_bytes(ip.octets());
+        row.prefix_length = bits.parse().map_err(|_| "invalid TUN prefix")?;
+        row.next_hop.family = 2;
+        row.next_hop.ip = u32::from_ne_bytes(plan.gateway.octets());
+        row.metric = 1;
+        row.protocol = 3; // MIB_IPPROTO_NETMGMT
+        if unsafe { CreateIpForwardEntry2(&row) } != 0
+            || unsafe { GetIpForwardEntry2(&mut row) } != 0
+            || row.index != index
+        {
+            return Err("TUN routes missing");
+        }
+        Ok(())
+    };
+    // The disjoint prefixes can be installed independently within TSUI's startup deadline.
+    std::thread::scope(|scope| -> Result<()> {
+        let batch = plan.prefixes.len().div_ceil(4).max(256);
+        let workers: Vec<_> = plan
+            .prefixes
+            .chunks(batch)
+            .map(|chunk| scope.spawn(move || chunk.iter().try_for_each(install)))
+            .collect();
+        for worker in workers {
+            worker.join().map_err(|_| "TUN route worker failed")??;
+        }
+        Ok(())
+    })?;
+    for peer in &plan.peers {
+        let mut egress = 0;
+        if unsafe { GetBestInterface(u32::from_ne_bytes(peer.octets()), &mut egress) } != 0
+            || egress == 0
+            || egress == index
+        {
+            return Err("node route loops into TUN");
+        }
+    }
+    Ok(())
+}
+
 pub struct Plan {
     pub name: String,
-    prefixes: String,
-    peers: String,
+    prefixes: Vec<String>,
+    peers: Vec<Ipv4Addr>,
     tun_ip: Ipv4Addr,
     tun_prefix: u8,
     gateway: Ipv4Addr,
@@ -114,7 +202,7 @@ impl Plan {
                 let ip = u32::from(server);
                 skip.push((ip, ip));
             }
-            peers.extend(crate::policy::DOMESTIC_DNS.iter().map(|s| s.to_string()));
+            peers.extend(crate::policy::DOMESTIC_DNS);
         }
         if skip
             .iter()
@@ -130,7 +218,7 @@ impl Plan {
             if tun.contains(*addr.ip()) {
                 return Err("node overlaps TUN subnet");
             }
-            peers.push(addr.ip().to_string());
+            peers.push(*addr.ip());
             let ip = u32::from(*addr.ip());
             skip.push((ip, ip));
         }
@@ -139,14 +227,15 @@ impl Plan {
         let _ = policy.dns();
         let mut prefixes = Vec::new();
         split(0, 0, &skip, &mut prefixes);
-        let prefixes = prefixes.join(",");
-        if prefixes.len() > 30000 {
-            return Err("too many managed route prefixes");
+        if prefixes.is_empty() {
+            return Err("TUN routes missing");
         }
+        peers.sort_unstable();
+        peers.dedup();
         Ok(Self {
             name: name.into(),
             prefixes,
-            peers: peers.join(","),
+            peers,
             tun_ip: tun.ip,
             tun_prefix: tun.prefix,
             gateway: tun.gateway,
@@ -161,8 +250,8 @@ impl Plan {
     pub async fn released() -> Result<()> {
         Self {
             name: String::new(),
-            prefixes: String::new(),
-            peers: String::new(),
+            prefixes: Vec::new(),
+            peers: Vec::new(),
             tun_ip: Ipv4Addr::UNSPECIFIED,
             tun_prefix: 0,
             gateway: Ipv4Addr::UNSPECIFIED,
@@ -187,8 +276,6 @@ impl Plan {
         ])
         .env("TSULAB_DEVICE", &self.name)
         .env("TSULAB_STAGE", stage)
-        .env("TSULAB_PREFIXES", &self.prefixes)
-        .env("TSULAB_PEERS", &self.peers)
         .env("TSULAB_TUN_IP", self.tun_ip.to_string())
         .env("TSULAB_TUN_PREFIX", self.tun_prefix.to_string())
         .env("TSULAB_GATEWAY", self.gateway.to_string())
@@ -212,7 +299,7 @@ impl Plan {
 
     pub async fn start(&self) -> Result<Network> {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let mut script = self
             .command("ready")
             .stdin(Stdio::piped())
@@ -226,6 +313,35 @@ impl Plan {
                 .ok_or("missing network readiness pipe")?,
         );
         let mut line = String::new();
+        if stdout
+            .read_line(&mut line)
+            .await
+            .map_err(|_| "network readiness pipe failed")?
+            == 0
+        {
+            status_result(
+                script
+                    .wait()
+                    .await
+                    .map_err(|_| "network readiness wait failed")?,
+            )?;
+            return Err("network setup exited before readiness");
+        }
+        let index = line
+            .trim()
+            .strip_prefix("routes ")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|i| *i != 0)
+            .ok_or("invalid TUN interface index")?;
+        install_routes(self, index)?;
+        script
+            .stdin
+            .as_mut()
+            .ok_or("missing network lifetime pipe")?
+            .write_all(b"installed\n")
+            .await
+            .map_err(|_| "network readiness pipe failed")?;
+        line.clear();
         if stdout
             .read_line(&mut line)
             .await
@@ -360,4 +476,24 @@ fn managed_routes_exclude_only_owned_exceptions() {
             .sum::<u64>(),
         (1u64 << 32) - 65537
     );
+}
+
+#[test]
+fn large_route_plan_preserves_exact_exclusions() {
+    let skip: Vec<_> = (0..=255)
+        .map(|i| {
+            let ip = u32::from(Ipv4Addr::new(10, i, 0, 1));
+            (ip, ip)
+        })
+        .collect();
+    let mut routes = Vec::new();
+    split(0, 0, &skip, &mut routes);
+    assert!(routes.join(",").len() > 30000);
+    let mut covered = 0u64;
+    for prefix in routes {
+        let (a, b) = range(&prefix).unwrap();
+        assert!(!skip.iter().any(|&(ip, _)| a <= ip && ip <= b));
+        covered += u64::from(b - a) + 1;
+    }
+    assert_eq!(covered, (1u64 << 32) - 256);
 }
