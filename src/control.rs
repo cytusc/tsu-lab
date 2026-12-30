@@ -132,6 +132,7 @@ async fn preview(
 enum Probe {
     Default,
     Tcp,
+    Icmp,
     Protocol,
     Dns,
 }
@@ -221,6 +222,7 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
     let use_protocol = matches!(mode, Probe::Protocol);
     let dns = matches!(mode, Probe::Dns);
     let tcp = matches!(mode, Probe::Tcp);
+    let icmp = matches!(mode, Probe::Icmp);
     let mut address_kind = None;
     let mut interface_index = None;
     let result = tokio::time::timeout(Duration::from_secs(3), async {
@@ -228,6 +230,28 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
             policy::probe_dns(n).await
         } else if use_protocol {
             n.probe_protocol().await
+        } else if icmp {
+            let addr = n
+                .server
+                .parse::<std::net::SocketAddrV4>()
+                .map_err(|_| "ICMP 探测需要已固定 IPv4 端点")?;
+            let ip = *addr.ip();
+            if app.tun {
+                let egress = *app.egress.read().unwrap();
+                let (kind, reason) = probe_address(app, ip, egress);
+                address_kind = Some(kind);
+                if let Some(reason) = reason {
+                    return Err(reason);
+                }
+                let egress = egress
+                    .filter(|e| {
+                        e.if_index != 0
+                            && (n.managed_index.is_none() || !e.local_ip.is_unspecified())
+                    })
+                    .ok_or("物理网卡未就绪")?;
+                interface_index = Some(egress.if_index);
+            }
+            direct::icmp_ping(ip).await
         } else if url && !app.tun {
             url_test(n).await
         } else if app.tun {
@@ -276,13 +300,15 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
         "协议"
     } else if url {
         "URLTest"
+    } else if icmp {
+        "ICMP"
     } else {
         "TCP"
     };
     let mut item = json!({"name":n.name,"transport":n.kind,"ok":ok,"method":method,
-        "timeout":matches!(result, Err("probe timeout" | "dial timeout" | "handshake timeout" | "DNS timeout")),
+        "timeout":matches!(result, Err("probe timeout" | "dial timeout" | "handshake timeout" | "DNS timeout" | "ICMP 探测超时")),
         "error":result.err(),"rtt_ms":if ok{Some(elapsed.as_millis().max(1))}else{None}});
-    if tcp || url {
+    if tcp || url || icmp {
         if ok {
             let micros = elapsed.as_micros();
             item["rtt_us"] = json!(micros);
@@ -323,6 +349,7 @@ async fn probe(
     let mode = match q.get("payload").map(String::as_str) {
         Some("dns") => Probe::Dns,
         Some("tcp") => Probe::Tcp,
+        Some("icmp") => Probe::Icmp,
         Some("urltest") => Probe::Default,
         Some(_) => return Err(Code::BAD_REQUEST),
         None if q.get("protocol").is_some_and(|value| value == "true") => Probe::Protocol,
@@ -738,6 +765,21 @@ mod tests {
             assert!(result["rtt_ms"].is_null() && result["rtt_us"].is_null());
             assert!(result["reason"].is_string());
         }
+    }
+
+    #[tokio::test]
+    async fn icmp_probe_reports_icmp_method() {
+        let nodes = nodes::parse(&["socks5://127.0.0.1:443#fixture".to_owned()]).unwrap();
+        let app = crate::tests::direct_kernel();
+        let result = measure(&app, &nodes[0], Probe::Icmp).await;
+        assert_eq!(result["method"], "ICMP");
+        #[cfg(windows)]
+        {
+            assert_eq!(result["ok"], true);
+            assert!(result["rtt_us"].is_u64());
+        }
+        #[cfg(not(windows))]
+        assert_eq!(result["ok"], false);
     }
 
     #[tokio::test]

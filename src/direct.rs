@@ -214,6 +214,80 @@ pub(crate) async fn bound_tcp(
     ))
 }
 
+/// Sends ICMP echo requests to a node endpoint without TCP termination or protocol traffic.
+/// TCP connect latency can be answered by an upstream transparent proxy and is not a real RTT.
+#[cfg(windows)]
+fn icmp_ping_blocking(ip: Ipv4Addr) -> Result<(), &'static str> {
+    use std::ffi::c_void;
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn IcmpCreateFile() -> *mut c_void;
+        fn IcmpCloseHandle(handle: *mut c_void) -> i32;
+        fn IcmpSendEcho(
+            handle: *mut c_void,
+            destination: u32,
+            request: *const c_void,
+            request_size: u16,
+            options: *const c_void,
+            reply: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+    }
+
+    const INVALID_HANDLE_VALUE: *mut c_void = usize::MAX as *mut c_void;
+    const IP_REQ_TIMED_OUT: i32 = 11010;
+    const ICMP_TIMEOUT_MS: u32 = 1500;
+    unsafe {
+        let handle = IcmpCreateFile();
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err("ICMP 句柄创建失败");
+        }
+        let payload = [0u8; 32];
+        let destination = u32::from_ne_bytes(ip.octets());
+        let mut reply = [0u64; 16];
+        let count = IcmpSendEcho(
+            handle,
+            destination,
+            payload.as_ptr().cast(),
+            payload.len() as u16,
+            std::ptr::null(),
+            reply.as_mut_ptr().cast(),
+            (reply.len() * std::mem::size_of::<u64>()) as u32,
+            ICMP_TIMEOUT_MS,
+        );
+        let last_error = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let status = if count > 0 {
+            let bytes = std::slice::from_raw_parts(reply.as_ptr().cast::<u8>(), 12);
+            u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+        } else {
+            last_error as u32
+        };
+        let _ = IcmpCloseHandle(handle);
+        if count == 0 || status != 0 {
+            return Err(if status == IP_REQ_TIMED_OUT as u32 {
+                "ICMP 探测超时"
+            } else {
+                "ICMP 无响应"
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn icmp_ping(ip: Ipv4Addr) -> Result<(), &'static str> {
+    tokio::task::spawn_blocking(move || icmp_ping_blocking(ip))
+        .await
+        .map_err(|_| "ICMP 探测失败")?
+}
+
+#[cfg(not(windows))]
+pub(crate) async fn icmp_ping(_ip: Ipv4Addr) -> Result<(), &'static str> {
+    Err("ICMP 探测仅支持 Windows")
+}
+
 #[cfg(windows)]
 async fn bound_udp(egress: Egress, ip: Ipv4Addr, port: u16) -> io::Result<tokio::net::UdpSocket> {
     use std::os::windows::io::AsRawSocket;
@@ -257,5 +331,11 @@ mod tests {
         assert_eq!(egress.local_ip, Ipv4Addr::new(192, 168, 1, 20));
         assert_eq!(egress.gateway, Ipv4Addr::new(192, 168, 1, 1));
         assert!(Egress::parse_ready("ready").is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn icmp_ping_replies_from_loopback() {
+        assert!(icmp_ping(Ipv4Addr::LOCALHOST).await.is_ok());
     }
 }
