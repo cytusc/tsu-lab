@@ -105,3 +105,20 @@ async fn overlapping_retransmissions_keep_the_suffix_and_fin() {
     client.read_to_end(&mut data).await.unwrap();
     assert_eq!(data, b"abcdefgh");
 }
+
+#[test]
+fn adaptive_rtt_estimator_clamps_and_converges() {
+    let mut rtt = Rtt::new();
+    assert_eq!(rtt.rto(), Rtt::INITIAL_RTO);
+    rtt.update(Duration::from_millis(80));
+    assert_eq!(rtt.srtt, Some(Duration::from_millis(80)));
+    assert_eq!(rtt.rto(), Duration::from_millis(240));
+    // Very low RTT is clamped to MIN_RTO.
+    for _ in 0..32 {
+        rtt.update(Duration::from_millis(2));
+    }
+    assert_eq!(rtt.rto(), Rtt::MIN_RTO);
+    // Extreme spike is clamped to MAX_RTO.
+    rtt.update(Duration::from_secs(10));
+    assert!(rtt.rto() <= Rtt::MAX_RTO);
+}

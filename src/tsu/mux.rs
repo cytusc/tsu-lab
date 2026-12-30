@@ -15,13 +15,63 @@ use tokio::{
 };
 
 const MAX_STREAMS: usize = 32;
-const CONNECTION_WINDOW: u64 = MAX_STREAMS as u64 * RECEIVE_WINDOW;
-const RETRY: Duration = Duration::from_millis(600);
+const CONNECTION_WINDOW: u64 = 32 << 20;
 const IDLE: Duration = Duration::from_secs(20);
 const MAX_INFLIGHT_DATA: usize = 128;
 const MAX_INFLIGHT_TOTAL: usize = 192;
 const MAX_RECV_BATCH: usize = 32;
 const MAX_REUSABLE_FRAMES: usize = 64;
+const MAX_RETRIES: u8 = 8;
+const MAX_RETRANSMIT_BATCH: usize = 16;
+
+struct Rtt {
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+}
+
+impl Rtt {
+    const MIN_RTO: Duration = Duration::from_millis(120);
+    const MAX_RTO: Duration = Duration::from_millis(1500);
+    const INITIAL_RTO: Duration = Duration::from_millis(400);
+
+    fn new() -> Self {
+        Self {
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rto: Self::INITIAL_RTO,
+        }
+    }
+
+    fn update(&mut self, sample: Duration) {
+        let sample = sample.clamp(Duration::from_millis(1), Self::MAX_RTO);
+        match self.srtt {
+            None => {
+                self.srtt = Some(sample);
+                self.rttvar = sample / 2;
+            }
+            Some(srtt) => {
+                let diff = srtt.abs_diff(sample);
+                self.rttvar = (self.rttvar * 3 + diff) / 4;
+                self.srtt = Some((srtt * 7 + sample) / 8);
+            }
+        }
+        let srtt = self.srtt.unwrap();
+        let raw = srtt + (self.rttvar * 4).max(Duration::from_millis(20));
+        self.rto = raw.clamp(Self::MIN_RTO, Self::MAX_RTO);
+    }
+
+    fn rto(&self) -> Duration {
+        self.rto
+    }
+}
+
+struct PendingPacket {
+    bytes: Vec<u8>,
+    sent_at: Instant,
+    retransmit_at: Instant,
+    retries: u8,
+}
 
 pub(super) struct Channel {
     pub tx: mpsc::Sender<Request>,
@@ -65,7 +115,7 @@ struct Flow {
 
 impl Flow {
     fn new(id: u64, credit: u64, slot: OwnedSemaphorePermit) -> (Self, RelayStream) {
-        let (local, pipe) = tokio::io::duplex(512 * 1024);
+        let (local, pipe) = tokio::io::duplex(1024 * 1024);
         let (cancel, wait) = oneshot::channel();
         let stream = RelayStream {
             pipe: local,
@@ -338,7 +388,8 @@ impl Streams {
 impl Session {
     pub(super) async fn relay(&mut self, mut requests: mpsc::Receiver<Request>) -> io::Result<()> {
         let mut streams = Streams::new();
-        let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut pending: BTreeMap<u64, PendingPacket> = BTreeMap::new();
+        let mut rtt = Rtt::new();
         let mut pn = 0u64;
         let mut next = 1u64;
         let mut input = [0; 1200];
@@ -347,8 +398,7 @@ impl Session {
         let mut stripes = crate::fec::Stripes::default();
         let mut largest = 0u64;
         let mut base = 1u64;
-        let mut timer = Instant::now() + RETRY;
-        let mut retries = 0;
+        let mut timer = Instant::now() + rtt.rto();
         let mut recovered: Vec<Vec<u8>> = Vec::new();
         let mut report = Vec::new();
         let mut ack = Vec::new();
@@ -388,14 +438,27 @@ impl Session {
                     streams.handle(event, &input, &mut frame);
                 }
                 _ = tokio::time::sleep_until(timer), if !pending.is_empty() => {
-                    if retries >= 8 {
-                        return Err(ErrorKind::TimedOut.into());
+                    let now = Instant::now();
+                    let mut sent = 0usize;
+                    let mut next_deadline: Option<Instant> = None;
+                    for pkt in pending.values_mut() {
+                        if pkt.retransmit_at <= now && sent < MAX_RETRANSMIT_BATCH {
+                            if pkt.retries >= MAX_RETRIES {
+                                return Err(ErrorKind::TimedOut.into());
+                            }
+                            self.send(&pkt.bytes).await?;
+                            pkt.retries += 1;
+                            let backoff =
+                                (rtt.rto() * (1u32 << pkt.retries.min(3))).min(Rtt::MAX_RTO);
+                            pkt.retransmit_at = now + backoff;
+                            sent += 1;
+                        }
+                        next_deadline = Some(match next_deadline {
+                            Some(cur) => cur.min(pkt.retransmit_at),
+                            None => pkt.retransmit_at,
+                        });
                     }
-                    for p in pending.values() {
-                        self.send(p).await?
-                    }
-                    retries += 1;
-                    timer = Instant::now() + RETRY;
+                    timer = next_deadline.unwrap_or(now + rtt.rto());
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     if idle {
@@ -430,15 +493,27 @@ impl Session {
                                     }
                                     let before = pending.len();
                                     let cutoff = top + 1 - gap;
+                                    let now = Instant::now();
+                                    let mut rtt_sample: Option<Duration> = None;
                                     while pending.first_key_value().is_some_and(|(&seq, _)| seq < cutoff) {
-                                        let (_, frame) = pending.pop_first().unwrap();
+                                        let (_, pkt) = pending.pop_first().unwrap();
+                                        // Karn's algorithm: only sample RTT from non-retransmitted packets.
+                                        if pkt.retries == 0 {
+                                            rtt_sample = Some(now.saturating_duration_since(pkt.sent_at));
+                                        }
                                         if reusable_frames.len() < MAX_REUSABLE_FRAMES {
-                                            reusable_frames.push(frame);
+                                            reusable_frames.push(pkt.bytes);
                                         }
                                     }
+                                    if let Some(sample) = rtt_sample {
+                                        rtt.update(sample);
+                                    }
                                     if pending.len() < before {
-                                        retries = 0;
-                                        timer = Instant::now() + RETRY;
+                                        timer = pending
+                                            .values()
+                                            .map(|pkt| pkt.retransmit_at)
+                                            .min()
+                                            .unwrap_or(now + rtt.rto());
                                     }
                                 }
                             }
@@ -539,11 +614,21 @@ impl Session {
                     pn - pending.keys().next().copied().unwrap_or(pn),
                 );
                 packet.extend_from_slice(&frame);
+                let now = Instant::now();
+                let retransmit_at = now + rtt.rto();
                 if pending.is_empty() {
-                    timer = Instant::now() + RETRY;
+                    timer = retransmit_at;
                 }
                 self.send(&packet).await?;
-                pending.insert(pn, packet);
+                pending.insert(
+                    pn,
+                    PendingPacket {
+                        bytes: packet,
+                        sent_at: now,
+                        retransmit_at,
+                        retries: 0,
+                    },
+                );
                 if let Some((reply, stream)) = opened {
                     let _ = reply.send(stream);
                 }

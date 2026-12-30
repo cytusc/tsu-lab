@@ -24,8 +24,8 @@ use tokio::{
 };
 use x25519_dalek::{EphemeralSecret, PublicKey};
 
-// Stay below the socket queue even when repair work stalls the reader.
-const RECEIVE_WINDOW: u64 = 512 << 10;
+// Stay below the 4 MiB socket queue even when repair work stalls the reader.
+const RECEIVE_WINDOW: u64 = 2 << 20;
 
 #[track_caller]
 pub(crate) fn invalid() -> io::Error {
