@@ -356,7 +356,10 @@ fn is_cn(ip: Ipv4Addr) -> bool {
     idx > 0 && ip <= ranges[idx - 1].1
 }
 
-fn dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
+const A: u16 = 1;
+const AAAA: u16 = 28;
+
+fn dns_query(name: &str, id: u16, qtype: u16) -> Option<Vec<u8>> {
     let name = name.trim().trim_matches('.');
     if name.is_empty() || name.len() > 253 {
         return None;
@@ -374,7 +377,7 @@ fn dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
         q.extend(label.as_bytes());
     }
     q.push(0);
-    q.extend(1u16.to_be_bytes());
+    q.extend(qtype.to_be_bytes());
     q.extend(1u16.to_be_bytes());
     Some(q)
 }
@@ -395,19 +398,18 @@ fn skip_name(p: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-fn parse_a(resp: &[u8], id: u16) -> Option<Vec<Ipv4Addr>> {
-    if resp.len() < 12 || u16::from_be_bytes([resp[0], resp[1]]) != id {
+fn parse_addresses(resp: &[u8], query: &[u8], qtype: u16) -> DnsAnswer {
+    if resp.len() < query.len()
+        || resp[..2] != query[..2]
+        || resp[2] & 0xfa != 0x80
+        || resp[3] & 0x0f != 0
+        || resp[4..6] != [0, 1]
+        || !resp[12..query.len()].eq_ignore_ascii_case(&query[12..])
+    {
         return None;
     }
-    if resp[2] & 0x80 == 0 || resp[3] & 0x0f != 0 {
-        return None;
-    }
-    let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
     let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    let mut at = 12;
-    for _ in 0..qd {
-        at = skip_name(resp, at)? + 4;
-    }
+    let mut at = query.len();
     let mut out = Vec::new();
     for _ in 0..an {
         at = skip_name(resp, at)?;
@@ -417,49 +419,71 @@ fn parse_a(resp: &[u8], id: u16) -> Option<Vec<Ipv4Addr>> {
         let len = u16::from_be_bytes([head[8], head[9]]) as usize;
         at += 10;
         let data = resp.get(at..at + len)?;
-        if typ == 1 && class == 1 && len == 4 {
-            out.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        if typ == qtype && class == 1 {
+            match (typ, len) {
+                (A, 4) => out.push(IpAddr::from(<[u8; 4]>::try_from(data).ok()?)),
+                (AAAA, 16) => out.push(IpAddr::from(<[u8; 16]>::try_from(data).ok()?)),
+                _ => return None,
+            }
         }
         at += len;
     }
     Some(out)
 }
 
+type DnsAnswer = Option<Vec<IpAddr>>;
+type DnsEntry = Arc<tokio::sync::OnceCell<(Instant, DnsAnswer)>>;
+
 #[derive(Default)]
 struct DnsCache {
-    entries: HashMap<String, (Instant, Option<Vec<Ipv4Addr>>)>,
+    entries: Mutex<HashMap<(Option<[u8; 32]>, String), DnsEntry>>,
 }
 
 impl DnsCache {
-    fn get(&self, key: &str) -> Option<Option<Vec<Ipv4Addr>>> {
-        let (at, value) = self.entries.get(key)?;
-        let ttl = if value.is_some() {
-            Duration::from_secs(300)
-        } else {
-            Duration::from_secs(15)
+    async fn lookup(
+        &self,
+        exit: Option<[u8; 32]>,
+        host: &str,
+        query: impl Future<Output = DnsAnswer>,
+    ) -> DnsAnswer {
+        let key = (exit, host.to_ascii_lowercase());
+        let cell = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.len() >= 4096 && !entries.contains_key(&key) {
+                entries.retain(|_, cell| cell.get().is_none() && Arc::strong_count(cell) > 1);
+            }
+            let cell = entries.entry(key).or_default();
+            if let Some((at, answer)) = cell.get() {
+                let ttl = Duration::from_secs(if answer.is_some() { 300 } else { 15 });
+                if at.elapsed() >= ttl {
+                    *cell = Default::default();
+                }
+            }
+            cell.clone()
         };
-        (at.elapsed() < ttl).then(|| value.clone())
-    }
-    fn put(&mut self, key: String, value: Option<Vec<Ipv4Addr>>) {
-        if self.entries.len() > 4096 {
-            self.entries.clear();
-        }
-        self.entries.insert(key, (Instant::now(), value));
+        // Only the initializer dials. Cancellation lets another waiter take over.
+        let (_, answer) = cell
+            .get_or_init(|| async {
+                let answer = query.await;
+                (Instant::now(), answer)
+            })
+            .await;
+        answer.clone()
     }
 }
 
 pub struct Policy {
     pub tun_addr: Option<TunAddr>,
     dns: Vec<Ipv4Addr>,
-    pub ipv6_block: bool,
-    pub ipv6_direct: bool,
+    pub ipv6: Option<Way>,
     pub domestic: bool,
     pub names_enabled: bool,
     pub names_auto: bool,
     direct: Vec<(u32, u32)>,
     rules: Rules,
     lanes: HashMap<String, String>,
-    cache: Mutex<DnsCache>,
+    cache: DnsCache,
+    direct_v6: DnsCache,
 }
 
 impl Policy {
@@ -514,8 +538,7 @@ impl Policy {
         let mut direct = Vec::new();
         let mut rules = Rules::default();
         let mut domestic = true;
-        let mut ipv6_block = false;
-        let mut ipv6_direct = false;
+        let mut ipv6 = None;
         if let Some(route) = doc.get("route") {
             let route = route.as_table_like().ok_or("route must be a table")?;
             if let Some(item) = route.get("china-direct") {
@@ -550,17 +573,17 @@ impl Policy {
                 }
             }
             if let Some(item) = route.get("ipv6") {
-                match item
+                let mode = item
                     .as_str()
                     .ok_or("route.ipv6 must be a string")?
                     .trim()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "" | "direct" => ipv6_direct = true,
-                    "block" | "proxy" => ipv6_block = true,
+                    .to_ascii_lowercase();
+                ipv6 = Some(match mode.as_str() {
+                    "" | "direct" => Way::Direct,
+                    "block" => Way::Block,
+                    "proxy" => Way::Proxy,
                     _ => return Err("unsupported route.ipv6 mode"),
-                }
+                });
             }
         }
         let (names_enabled, names_auto) = match doc.get("names") {
@@ -575,15 +598,15 @@ impl Policy {
         Ok(Self {
             tun_addr,
             dns,
-            ipv6_block,
-            ipv6_direct,
+            ipv6,
             domestic,
             names_enabled,
             names_auto,
             direct,
             rules,
             lanes,
-            cache: Mutex::new(DnsCache::default()),
+            cache: DnsCache::default(),
+            direct_v6: DnsCache::default(),
         })
     }
 
@@ -604,15 +627,7 @@ impl Policy {
     pub async fn decide(&self, host: &str) -> Way {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return match ip {
-                IpAddr::V6(_) => {
-                    if self.ipv6_block {
-                        Way::Block
-                    } else if self.ipv6_direct {
-                        Way::Direct
-                    } else {
-                        Way::Proxy
-                    }
-                }
+                IpAddr::V6(_) => self.ipv6.clone().unwrap_or(Way::Proxy),
                 IpAddr::V4(ip) => {
                     if let Some(way) = self.rules.match_ip(ip) {
                         return way;
@@ -631,61 +646,86 @@ impl Policy {
         if self.domestic
             && self.names_auto
             && let Some(ips) = self.resolve_domestic(host).await
-            && ips.iter().any(|ip| is_cn(*ip))
+            && ips
+                .iter()
+                .any(|ip| matches!(ip, IpAddr::V4(v4) if is_cn(*v4)))
         {
             return Way::Direct;
         }
         Way::Proxy
     }
 
-    pub async fn resolve_domestic(&self, host: &str) -> Option<Vec<Ipv4Addr>> {
+    pub async fn resolve_domestic(&self, host: &str) -> DnsAnswer {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return Some(vec![ip]);
+            return Some(vec![ip.into()]);
         }
-        let key = format!("d:{host}");
-        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
-            return hit;
-        }
-        let mut found = None;
-        for server in DOMESTIC_DNS {
-            if let Some(ips) = query_udp(server, host).await {
-                found = Some(ips);
-                break;
-            }
-        }
-        self.cache.lock().unwrap().put(key, found.clone());
-        found
+        self.cache
+            .lookup(None, host, async {
+                let allow_v6 = matches!(self.ipv6, None | Some(Way::Direct));
+                resolve_addresses(&DOMESTIC_DNS, allow_v6, |server, family| {
+                    query_udp(server, host, family)
+                })
+                .await
+            })
+            .await
     }
 
-    pub async fn resolve_tunnel(&self, node: &Arc<Node>, host: &str) -> Option<Vec<Ipv4Addr>> {
-        if host.parse::<IpAddr>().is_ok() {
+    pub async fn resolve_direct_v6(&self, host: &str) -> DnsAnswer {
+        self.direct_v6
+            .lookup(None, host, async {
+                for server in DOMESTIC_DNS {
+                    if let Some(ips) = query_udp(server, host, AAAA).await {
+                        return Some(ips);
+                    }
+                }
+                None
+            })
+            .await
+    }
+
+    pub async fn resolve_tunnel(&self, node: &Arc<Node>, host: &str) -> DnsAnswer {
+        if !self.names_enabled || host.parse::<IpAddr>().is_ok() {
             return None;
         }
-        let key = format!("t:{host}");
-        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
-            return hit;
-        }
-        let servers: Vec<Ipv4Addr> = if self.dns.is_empty() {
-            vec![Ipv4Addr::new(8, 8, 8, 8)]
-        } else {
-            self.dns.clone()
-        };
-        let mut found = None;
-        for server in servers {
-            if let Some(ips) = query_tcp(node, server, host).await {
-                found = Some(ips);
-                break;
-            }
-        }
-        self.cache.lock().unwrap().put(key, found.clone());
-        found
+        self.cache
+            .lookup(Some(node.connection_id), host, async {
+                let servers = if self.dns.is_empty() {
+                    &[Ipv4Addr::new(8, 8, 8, 8)][..]
+                } else {
+                    &self.dns
+                };
+                let allow_v6 = matches!(self.ipv6, None | Some(Way::Proxy));
+                resolve_addresses(servers, allow_v6, |server, family| async move {
+                    query_tcp(node, server, host, family).await.ok()
+                })
+                .await
+            })
+            .await
     }
 }
 
-async fn query_udp(server: Ipv4Addr, host: &str) -> Option<Vec<Ipv4Addr>> {
+async fn resolve_addresses<F: Future<Output = DnsAnswer> + Send>(
+    servers: &[Ipv4Addr],
+    allow_v6: bool,
+    query: impl Fn(Ipv4Addr, u16) -> F,
+) -> DnsAnswer {
+    for &server in servers {
+        if let Some(ips) = query(server, A).await {
+            if !ips.is_empty() || !allow_v6 {
+                return Some(ips);
+            }
+            if let Some(v6) = query(server, AAAA).await {
+                return Some(v6);
+            }
+        }
+    }
+    None
+}
+
+async fn query_udp(server: Ipv4Addr, host: &str, qtype: u16) -> DnsAnswer {
     use tokio::net::UdpSocket;
-    let id = (std::process::id() as u16).wrapping_add(0x51a3);
-    let query = dns_query(host, id)?;
+    let id = rand_core::RngCore::next_u32(&mut rand_core::OsRng) as u16;
+    let query = dns_query(host, id, qtype)?;
     let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect((server, 53)).await.ok()?;
     socket.send(&query).await.ok()?;
@@ -697,40 +737,140 @@ async fn query_udp(server: Ipv4Addr, host: &str) -> Option<Vec<Ipv4Addr>> {
             .await
             .ok()?
             .ok()?;
-        if let Some(ips) = parse_a(&buf[..n], id) {
+        if let Some(ips) = parse_addresses(&buf[..n], &query, qtype) {
             return Some(ips);
         }
     }
 }
 
-async fn query_tcp(node: &Arc<Node>, server: Ipv4Addr, host: &str) -> Option<Vec<Ipv4Addr>> {
+pub async fn probe_dns(node: &Node) -> Result<(), &'static str> {
+    let ips = query_tcp(node, Ipv4Addr::new(8, 8, 8, 8), "example.com", A).await?;
+    if ips.is_empty() {
+        return Err("empty DNS answer");
+    }
+    Ok(())
+}
+
+async fn query_tcp(
+    node: &Node,
+    server: Ipv4Addr,
+    host: &str,
+    qtype: u16,
+) -> Result<Vec<IpAddr>, &'static str> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let id = (std::process::id() as u16).wrapping_add(0x9e37);
-    let query = dns_query(host, id)?;
+    let id = rand_core::RngCore::next_u32(&mut rand_core::OsRng) as u16;
+    let query = dns_query(host, id, qtype).ok_or("invalid DNS name")?;
     let mut wire = Vec::with_capacity(query.len() + 2);
     wire.extend((query.len() as u16).to_be_bytes());
     wire.extend(&query);
     let work = async {
-        let mut stream = node.dial(&server.to_string(), 53).await.ok()?;
-        stream.write_all(&wire).await.ok()?;
-        let mut len = [0u8; 2];
-        stream.read_exact(&mut len).await.ok()?;
-        let mut resp = vec![0u8; u16::from_be_bytes(len) as usize];
-        if resp.len() > 4096 {
-            return None;
+        let mut stream = node.dial(&server.to_string(), 53).await?;
+        stream
+            .write_all(&wire)
+            .await
+            .map_err(|_| "DNS write failed")?;
+        let len = stream.read_u16().await.map_err(|_| "DNS read failed")? as usize;
+        if !(12..=4096).contains(&len) {
+            return Err("invalid DNS length");
         }
-        stream.read_exact(&mut resp).await.ok()?;
-        parse_a(&resp, id)
+        let mut resp = vec![0u8; len];
+        stream
+            .read_exact(&mut resp)
+            .await
+            .map_err(|_| "DNS read failed")?;
+        parse_addresses(&resp, &query, qtype).ok_or("invalid DNS answer")
     };
     tokio::time::timeout(Duration::from_millis(2800), work)
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| "DNS timeout")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ipv6_only_fallback_obeys_route_and_skips_dual_stack() {
+        let servers = [Ipv4Addr::LOCALHOST];
+        let v6 = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+        let query = |_, qtype| async move { Some(if qtype == A { vec![] } else { vec![v6] }) };
+        assert_eq!(
+            resolve_addresses(&servers, true, query).await,
+            Some(vec![v6])
+        );
+        assert_eq!(
+            resolve_addresses(&servers, false, query).await,
+            Some(vec![])
+        );
+        let dual = |_, qtype| async move {
+            assert_eq!(qtype, A);
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        };
+        assert!(resolve_addresses(&servers, true, dual).await.is_some());
+    }
+
+    #[test]
+    fn aaaa_answer_must_match_question() {
+        let query = dns_query("demo.test", 42, AAAA).unwrap();
+        let mut resp = query.clone();
+        resp[2] = 0x81;
+        resp[7] = 1;
+        resp.extend([0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+        let ip = std::net::Ipv6Addr::LOCALHOST;
+        resp.extend(ip.octets());
+        assert_eq!(parse_addresses(&resp, &query, AAAA), Some(vec![ip.into()]));
+        resp[13] = b'x';
+        assert!(parse_addresses(&resp, &query, AAAA).is_none());
+        resp[13] = b'd';
+        resp.pop();
+        assert!(parse_addresses(&resp, &query, AAAA).is_none());
+    }
+
+    #[tokio::test]
+    async fn dns_queries_share_work_only_on_the_same_exit() {
+        let cache = DnsCache::default();
+        let calls = std::cell::Cell::new(0);
+        let query = || async {
+            calls.set(calls.get() + 1);
+            tokio::task::yield_now().await;
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+        };
+        let (first, second) = tokio::join!(
+            cache.lookup(Some([1; 32]), "Example.org", query()),
+            cache.lookup(Some([1; 32]), "example.org", query()),
+        );
+        assert_eq!(first, second);
+        assert_eq!(calls.get(), 1);
+        cache.lookup(None, "example.org", query()).await;
+        cache.lookup(Some([2; 32]), "example.org", query()).await;
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn dns_cancelled_initializer_can_retry_and_cache_failure() {
+        let cache = DnsCache::default();
+        let pending = cache.lookup(None, "demo.test", std::future::pending());
+        tokio::select! {
+            biased;
+            _ = pending => panic!("unexpected answer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(cache.lookup(None, "demo.test", async { None }).await, None);
+        let hit = cache
+            .lookup(None, "demo.test", async { panic!("duplicate query") })
+            .await;
+        assert_eq!(hit, None);
+    }
+
+    #[tokio::test]
+    async fn names_disabled_preserves_proxy_domain_without_dns_dial() {
+        let doc = "[names]\nenabled = false".parse().unwrap();
+        let policy = Policy::load(&doc, &[], Path::new(".")).unwrap();
+        let nodes = crate::nodes::parse(&["socks5://127.0.0.1:1080".to_owned()]).unwrap();
+        let host = crate::resolve_tunnel(&policy, &nodes[0], "example.org").await;
+        assert_eq!(host, "example.org");
+        assert!(policy.cache.entries.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn tun_addr_derives_gateway_and_subnet() {
@@ -772,15 +912,16 @@ mod tests {
         let path = list_path(url, Path::new("base")).unwrap();
         let name = path.file_name().unwrap().to_str().unwrap();
         assert_eq!(name, "category-ai-cn.list-f3df99f6");
-        let parsed = parse_a(
+        let parsed = parse_addresses(
             &[
                 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'a', b'b', b'c', 0, 0, 1, 0, 1,
                 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
             ],
-            0x1234,
+            &dns_query("abc", 0x1234, A).unwrap(),
+            A,
         )
         .unwrap();
-        assert_eq!(parsed, vec![Ipv4Addr::new(1, 2, 3, 4)]);
+        assert_eq!(parsed, vec![IpAddr::from([1, 2, 3, 4])]);
     }
 
     #[test]

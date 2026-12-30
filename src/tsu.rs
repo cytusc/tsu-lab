@@ -1,5 +1,6 @@
 //! Tsubasa v2 client. Negotiates reliable streams and datagram targets.
-//! Each connection owns one UDP session, one path and stream 1.
+//! TCP streams share bounded per-node sessions. UDP targets retain independent sessions.
+mod mux;
 use crate::nodes::Stream;
 const CAP_STREAM: u64 = 1 << 3;
 const CAP_DATAGRAM: u64 = 1 << 4;
@@ -12,12 +13,11 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use std::{
-    collections::BTreeMap,
     io::{self, ErrorKind},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::DuplexStream,
     net::UdpSocket,
     sync::OnceCell,
     time::{Instant, timeout},
@@ -50,6 +50,8 @@ pub struct Client {
     addr: String,
     secret: String,
     psk: OnceCell<[u8; 32]>,
+    negotiated_udp: std::sync::Mutex<Option<bool>>,
+    tcp: tokio::sync::Mutex<Vec<mux::Channel>>,
 }
 impl Client {
     pub fn new(addr: String, secret: String) -> Self {
@@ -57,6 +59,8 @@ impl Client {
             addr,
             secret,
             psk: OnceCell::new(),
+            negotiated_udp: Default::default(),
+            tcp: Default::default(),
         }
     }
     async fn connect(&self) -> Result<Session, &'static str> {
@@ -83,13 +87,22 @@ impl Client {
                 .map_err(|_| "derivation failed")?
             })
             .await?;
-        Session::connect(&self.addr, psk)
-            .await
-            .map_err(|_| "handshake failed")
+        let session =
+            Session::connect(&self.addr, psk)
+                .await
+                .map_err(|error| match error.kind() {
+                    ErrorKind::TimedOut => "handshake timeout",
+                    ErrorKind::InvalidData => "invalid handshake response",
+                    _ => crate::nodes::io_failure(&error),
+                })?;
+        *self.negotiated_udp.lock().unwrap() = Some(session.datagram);
+        Ok(session)
+    }
+    pub fn negotiated_udp(&self) -> Option<bool> {
+        *self.negotiated_udp.lock().unwrap()
     }
     pub async fn dial(&self, host: &str, port: u16) -> Result<Stream, &'static str> {
-        let mut session = self.connect().await?;
-        let addr = if host.contains(':') {
+        let mut addr = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
             format!("{host}:{port}")
@@ -97,25 +110,39 @@ impl Client {
         if addr.len() > 255 {
             return Err("destination too long");
         }
-        let mut open = vec![1, 0, 14];
-        put(&mut open, RECEIVE_WINDOW);
-        // Go's Stream.sendLimit reserves three quarters of connection credit for peers.
-        put(&mut open, 4 * RECEIVE_WINDOW);
-        open.extend([5, 1, addr.len() as u8]);
-        open.extend(addr.as_bytes());
-        session.send(&open).await.map_err(|_| "open failed")?;
-        let (a, b) = tokio::io::duplex(128 * 1024);
-        let relay = tokio::spawn(async move {
-            if let Err(e) = session.relay(b, open).await {
-                eprintln!("Tsubasa stream stopped: {}", e.kind());
+        let (mut reply, opened) = tokio::sync::oneshot::channel();
+        loop {
+            let mut pool = self.tcp.lock().await;
+            pool.retain(|channel| !channel.tx.is_closed());
+            let available = pool
+                .iter()
+                .find_map(|channel| channel.reserve().map(|slot| (channel, slot)));
+            let (channel, slot) = if let Some(pair) = available {
+                pair
+            } else {
+                let mut session = self.connect().await?;
+                let (channel, rx) = mux::Channel::new();
+                let slot = channel.reserve().ok_or("session full")?;
+                tokio::spawn(async move {
+                    if let Err(error) = session.relay(rx).await {
+                        eprintln!("Tsubasa session stopped: {}", error.kind());
+                    }
+                });
+                pool.push(channel);
+                (pool.last().unwrap(), slot)
+            };
+            // Every queued request holds one of the channel's stream slots.
+            match channel.tx.try_send(mux::Request { slot, addr, reply }) {
+                Ok(()) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(request)) => {
+                    addr = request.addr;
+                    reply = request.reply;
+                }
+                Err(_) => return Err("session full"),
             }
-        });
-        Ok(Box::new(RelayStream {
-            pipe: a,
-            relay: relay.abort_handle(),
-            read_eof: false,
-            write_shutdown: false,
-        }))
+        }
+        let stream = opened.await.map_err(|_| "open failed")?;
+        Ok(Box::new(stream))
     }
 
     pub async fn dial_udp(&self, host: &str, port: u16) -> Result<DatagramStream, &'static str> {
@@ -137,10 +164,11 @@ impl Client {
         put(&mut open, 4 * RECEIVE_WINDOW);
         open.extend([5, 1, addr.len() as u8]);
         open.extend(addr.as_bytes());
+        session.send(&open).await.map_err(|_| "open failed")?;
         let (out_tx, out_rx) = tokio::sync::mpsc::channel(64);
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(64);
         let task = tokio::spawn(async move {
-            if let Err(error) = session.datagram_loop(open, out_rx, in_tx).await {
+            if let Err(error) = session.datagram_loop(out_rx, in_tx).await {
                 eprintln!("Tsubasa datagram stopped: {}", error.kind());
             }
         });
@@ -199,7 +227,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 struct RelayStream {
     pipe: DuplexStream,
-    relay: tokio::task::AbortHandle,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     read_eof: bool,
     write_shutdown: bool,
 }
@@ -245,8 +273,10 @@ impl AsyncWrite for RelayStream {
 impl Drop for RelayStream {
     fn drop(&mut self) {
         // A clean half-close in each direction can still leave a FIN awaiting ACK.
-        if !(self.read_eof && self.write_shutdown) {
-            self.relay.abort();
+        if !(self.read_eof && self.write_shutdown)
+            && let Some(cancel) = self.cancel.take()
+        {
+            let _ = cancel.send(());
         }
     }
 }
@@ -465,242 +495,20 @@ impl Session {
         };
         Some((p, frame))
     }
-    async fn relay(&mut self, mut pipe: DuplexStream, open: Vec<u8>) -> io::Result<()> {
-        let mut pending = BTreeMap::from([(1u64, open)]);
-        let mut input = [0; 1024];
-        let mut wire = [0; 4096];
-        let (mut pn, mut sent, mut received, mut next) = (1u64, 0u64, 0u64, 1u64);
-        let mut parts = BTreeMap::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut stripes = crate::fec::Stripes::default();
-        let mut largest = 0u64;
-        let mut base = 1u64;
-        let mut eof = false;
-        let mut remote_eof = false;
-        let mut timer = Instant::now() + Duration::from_millis(600);
-        let mut retries = 0;
-        let mut credit = 8 << 20;
-        let mut window = RECEIVE_WINDOW;
-        let mut recovered: Vec<Vec<u8>> = Vec::new();
-        let mut report = Vec::new();
-        let mut ack = Vec::new();
-        // Keep one acknowledged frame buffer per session for the next upload.
-        let mut reusable_frame = Vec::new();
-        loop {
-            if remote_eof && eof && pending.is_empty() {
-                return Ok(());
-            }
-            tokio::select! {
-                r = pipe.read(&mut input), if !eof && pending.len() < 16 && sent + 1024 <= credit => {
-                    let size = r?;
-                    eof = size == 0;
-                    pn += 1;
-                    // Three u64 varints, a two-byte length (at most 1024), and three fixed bytes.
-                    let mut p = std::mem::take(&mut reusable_frame);
-                    p.clear();
-                    p.reserve(size + 35);
-                    put(&mut p, pn);
-                    put(&mut p, pn - pending.keys().next().copied().unwrap_or(pn));
-                    p.extend([1, eof as u8, 1]);
-                    put(&mut p, sent);
-                    put(&mut p, size as u64);
-                    p.extend(&input[..size]);
-                    sent += size as u64;
-                    if pending.is_empty() {
-                        timer = Instant::now() + Duration::from_millis(600)
-                    }
-                    self.send(&p).await?;
-                    pending.insert(pn, p);
-                }
-                _ = tokio::time::sleep_until(timer), if !pending.is_empty() => {
-                    if retries >= 8 {
-                        return Err(ErrorKind::TimedOut.into());
-                    }
-                    for p in pending.values() {
-                        self.send(p).await?
-                    }
-                    retries += 1;
-                    timer = Instant::now() + Duration::from_millis(600);
-                }
-                _ = tokio::time::sleep(Duration::from_secs(120)) => return Err(ErrorKind::TimedOut.into()),
-                size = self.socket.recv(&mut wire) => {
-                    let Some((raw, frame)) = self.open(&wire[..size?]) else {
-                        continue;
-                    };
-                    let mut p = &raw[frame];
-                    if p.first() == Some(&0) {
-                        p = &p[1..];
-                        let len = uv(&mut p)?;
-                        let mut feedback = take(&mut p, len)?;
-                        if feedback.first() == Some(&15) {
-                            return Err(invalid());
-                        }
-                        if feedback.first() == Some(&13) {
-                            feedback = &feedback[1..];
-                            let top = uv(&mut feedback)?;
-                            uv(&mut feedback)?;
-                            let gap = uv(&mut feedback)?;
-                            if top > pn || gap > top + 1 {
-                                return Err(invalid());
-                            }
-                            let before = pending.len();
-                            let cutoff = top + 1 - gap;
-                            while pending.first_key_value().is_some_and(|(&seq, _)| seq < cutoff) {
-                                let (_, frame) = pending.pop_first().unwrap();
-                                if frame.capacity() > reusable_frame.capacity() {
-                                    reusable_frame = frame;
-                                }
-                            }
-                            if pending.len() < before {
-                                retries = 0;
-                                timer = Instant::now() + Duration::from_millis(600)
-                            }
-                        }
-                    }
-                    if p.is_empty() {
-                        continue;
-                    }
-                    // Borrow the incoming plaintext. Only FEC recovery enqueues owned packets.
-                    let mut incoming = Some(p);
-                    loop {
-                        let rebuilt;
-                        let packet = if let Some(packet) = incoming.take() {
-                            packet
-                        } else if let Some(packet) = recovered.pop() {
-                            rebuilt = packet;
-                            rebuilt.as_slice()
-                        } else {
-                            break;
-                        };
-                        let mut p = packet;
-                        let seq = uv(&mut p)?;
-                        let below = uv(&mut p)?;
-                        if seq == 0 || seq > next + 8192 || below > seq {
-                            continue;
-                        }
-                        largest = largest.max(seq);
-                        base = base.max(seq - below);
-                        stripes.advance(base);
-                        next = next.max(base);
-                        if seq < next || !seen.insert(seq) {
-                            continue;
-                        }
-                        while !p.is_empty() {
-                            match take(&mut p, 1)?[0] {
-                                1 => {
-                                    let fin = take(&mut p, 1)?[0] & 1 != 0;
-                                    if uv(&mut p)? != 1 {
-                                        return Err(invalid());
-                                    }
-                                    let off = uv(&mut p)?;
-                                    let len = uv(&mut p)?;
-                                    let data = take(&mut p, len)?;
-                                    if off.saturating_add(len) > window || parts.len() > 8192 {
-                                        return Err(invalid());
-                                    }
-                                    if !remote_eof && off >= received {
-                                        parts.entry(off).or_insert_with(|| (data.to_vec(), fin));
-                                    }
-                                }
-                                3 => {
-                                    let id = uv(&mut p)?;
-                                    let max = uv(&mut p)?;
-                                    if id == 1 {
-                                        credit = credit.max(max)
-                                    }
-                                }
-                                4 => return Err(ErrorKind::ConnectionReset.into()),
-                                6 => {}
-                                9 => {
-                                    for _ in 0..3 {
-                                        uv(&mut p)?;
-                                    }
-                                }
-                                14 => {
-                                    credit = uv(&mut p)?.min(uv(&mut p)?);
-                                }
-                                11 => {
-                                    let index = uv(&mut p)?;
-                                    let delta = uv(&mut p)?;
-                                    let first = seq.checked_sub(delta).ok_or_else(invalid)?;
-                                    if first >= base {
-                                        recovered.extend(stripes.member(first, index, packet)?);
-                                    }
-                                }
-                                kind @ (7 | 20) => recovered.extend(stripes.repair(&mut p, kind == 20, base, seq)?),
-                                _ => return Err(invalid()),
-                            }
-                        }
-                    }
-                    drop(raw);
-                    while let Some(seq) = seen.first().copied().filter(|seq| *seq <= next) {
-                        seen.pop_first();
-                        if seq == next {
-                            next += 1;
-                        }
-                    }
-                    report.clear();
-                    report.push(13);
-                    put(&mut report, largest);
-                    put(&mut report, 0);
-                    put(&mut report, largest + 1 - next);
-                    if next <= largest {
-                        stripes.report(&mut report, largest, next)
-                    } else {
-                        report.push(0)
-                    }
-                    ack.clear();
-                    ack.push(0);
-                    put(&mut ack, report.len() as u64);
-                    ack.extend_from_slice(&report);
-                    self.send(&ack).await?;
-                    while let Some((data, fin)) = parts.remove(&received) {
-                        pipe.write_all(&data).await?;
-                        received += data.len() as u64;
-                        if fin {
-                            pipe.shutdown().await?;
-                            remote_eof = true;
-                            parts.clear();
-                            break;
-                        }
-                    }
-                    if !remote_eof && received + RECEIVE_WINDOW / 2 > window && pending.len() < 18 {
-                        if pending.is_empty() {
-                            timer = Instant::now() + Duration::from_millis(600)
-                        }
-                        window = received + RECEIVE_WINDOW;
-                        pn += 1;
-                        let mut update = vec![];
-                        put(&mut update, pn);
-                        put(
-                            &mut update,
-                            pn - pending.keys().next().copied().unwrap_or(pn),
-                        );
-                        update.extend([3, 1]);
-                        put(&mut update, window);
-                        update.extend([3, 0]);
-                        put(&mut update, received + 4 * RECEIVE_WINDOW);
-                        self.send(&update).await?;
-                        pending.insert(pn, update);
-                    }
-                }
-            }
-        }
-    }
     async fn datagram_loop(
         &mut self,
-        open: Vec<u8>,
         mut out: tokio::sync::mpsc::Receiver<Vec<u8>>,
         inc: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> io::Result<()> {
-        self.send(&open).await?;
+        let mut report = Vec::with_capacity(16);
+        let mut ack = Vec::with_capacity(18);
+        let mut packet = Vec::with_capacity(1452);
         let mut pn = 1u64;
         let mut buf = vec![0u8; 65535];
         let mut seen = std::collections::BTreeSet::new();
         let mut largest = 0u64;
         loop {
             tokio::select! {
-                biased;
                 result = self.socket.recv(&mut buf) => {
                     let size = result?;
                     let Some((raw, frame)) = self.open(&buf[..size]) else { continue; };
@@ -716,8 +524,7 @@ impl Session {
                     }
                     let seq = uv(&mut p)?;
                     let _below = uv(&mut p)?;
-                    let fresh = seen.insert(seq);
-                    largest = largest.max(seq);
+                    let fresh = !seen.contains(&seq);
                     let mut delivered = Vec::new();
                     let mut reset = false;
                     let result: io::Result<()> = (|| {
@@ -766,7 +573,7 @@ impl Session {
                                     let len = uv(&mut p)?;
                                     let data = take(&mut p, len)?;
                                     if id == 1 && fresh {
-                                        delivered.push(data.to_vec());
+                                        delivered.push(data);
                                     }
                                 }
                                 11 | 16 => {
@@ -784,7 +591,11 @@ impl Session {
                         }
                         Ok(())
                     })();
-                    let _ = result;
+                    if result.is_err() {
+                        continue;
+                    }
+                    seen.insert(seq);
+                    largest = largest.max(seq);
                     if seen.len() > 4096 {
                         let cutoff = largest.saturating_sub(2048);
                         while seen.first().is_some_and(|seq| *seq < cutoff) {
@@ -792,26 +603,28 @@ impl Session {
                         }
                     }
                     for datagram in delivered {
-                        let _ = inc.try_send(datagram);
+                        let _ = inc.try_send(datagram.to_vec());
                     }
                     if reset {
                         return Ok(());
                     }
-                    let mut report = vec![13];
+                    report.clear();
+                    report.push(13);
                     put(&mut report, largest);
                     put(&mut report, 0);
                     put(&mut report, 0);
                     report.push(0);
-                    let mut ack = Vec::new();
+                    ack.clear();
                     ack.push(0);
                     put(&mut ack, report.len() as u64);
-                    ack.extend(report);
+                    ack.extend_from_slice(&report);
                     self.send(&ack).await?;
                 }
                 item = out.recv(), if pn < u64::MAX => {
                     let Some(data) = item else { return Ok(()); };
                     pn += 1;
-                    let mut packet = Vec::with_capacity(data.len() + 16);
+                    packet.clear();
+                    packet.reserve(data.len() + 16);
                     put(&mut packet, pn);
                     put(&mut packet, 0);
                     packet.push(10);
@@ -856,18 +669,16 @@ pub(crate) fn uv(p: &mut &[u8]) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn relay_drop_cancels_only_an_incomplete_stream() {
         for graceful in [false, true] {
             let (pipe, mut peer) = tokio::io::duplex(64);
-            let (finish, wait) = tokio::sync::oneshot::channel::<()>();
-            let task = tokio::spawn(async move {
-                let _ = wait.await;
-            });
+            let (cancel, wait) = tokio::sync::oneshot::channel();
             let mut stream = RelayStream {
                 pipe,
-                relay: task.abort_handle(),
+                cancel: Some(cancel),
                 read_eof: false,
                 write_shutdown: false,
             };
@@ -877,12 +688,7 @@ mod tests {
                 assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             }
             drop(stream);
-            if graceful {
-                finish.send(()).unwrap();
-                task.await.unwrap();
-            } else {
-                assert!(task.await.unwrap_err().is_cancelled());
-            }
+            assert_eq!(wait.await.is_err(), graceful);
         }
     }
 
@@ -918,6 +724,43 @@ mod tests {
                 .unwrap(),
         );
         wire
+    }
+
+    #[tokio::test]
+    async fn datagram_flow_rejects_partial_frames_and_reuses_buffers() {
+        let mut session = local_session().await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer.connect(session.socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        session
+            .socket
+            .connect(peer.local_addr().unwrap())
+            .await
+            .unwrap();
+        let bad = incoming(&session, 0, &[19, 7, 1, 0, 10, 1, 1, 9, 10, 1, 3]);
+        let good = incoming(&session, 1, &[19, 7, 1, 0, 10, 1, 1, 7]);
+        let next = incoming(&session, 2, &[19, 7, 2, 0, 10, 1, 1, 8]);
+        let (tx, out) = tokio::sync::mpsc::channel(4);
+        let (inc, mut rx) = tokio::sync::mpsc::channel(4);
+        let exchange = async move {
+            let mut wire = [0; 2048];
+            peer.send(&bad).await.unwrap();
+            for (frame, expected) in [(good, 7), (next, 8)] {
+                peer.send(&frame).await.unwrap();
+                assert_eq!(rx.recv().await.unwrap(), [expected]);
+                peer.recv(&mut wire).await.unwrap();
+                tx.send(vec![expected]).await.unwrap();
+                peer.recv(&mut wire).await.unwrap();
+            }
+            drop(tx);
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(session.datagram_loop(out, inc), exchange)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
@@ -963,9 +806,22 @@ mod tests {
             .unwrap();
         let fin = incoming(&session, 0, &[19, 7, 1, 0, 1, 1, 1, 0, 0]);
         let ack = incoming(&session, 1, &[19, 7, 0, 4, 13, 3, 0, 0]);
-        let (mut client, pipe) = tokio::io::duplex(64);
+        let (channel, rx) = mux::Channel::new();
         let exchange = async {
+            let (reply, opened) = tokio::sync::oneshot::channel();
+            channel
+                .tx
+                .send(mux::Request {
+                    slot: channel.reserve().unwrap(),
+                    addr: "localhost:1".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            drop(channel);
+            let mut client = opened.await.unwrap();
             let mut wire = [0; 4096];
+            peer.recv(&mut wire).await.unwrap();
             peer.send(&fin).await.unwrap();
             assert_eq!(
                 client.read_u8().await.unwrap_err().kind(),
@@ -979,7 +835,7 @@ mod tests {
             peer.send(&ack).await.unwrap();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(session.relay(pipe, vec![1]), exchange)
+            tokio::join!(session.relay(rx), exchange)
         })
         .await
         .unwrap();

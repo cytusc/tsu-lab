@@ -76,7 +76,7 @@ try {
         & "$env:SystemRoot\System32\route.exe" ADD $addr MASK $mask $gateway METRIC 1 IF $i | Out-Null
         if ($LASTEXITCODE -ne 0) { exit 15 }
     }
-    if ($env:TSULAB_IPV6 -eq 'block') {
+    if ($env:TSULAB_IPV6 -in @('block', 'proxy')) {
         New-NetIPAddress -InterfaceIndex $i -IPAddress 'fd00:dead:beef::1' -PrefixLength 64 -ErrorAction SilentlyContinue | Out-Null
         New-NetRoute -InterfaceIndex $i -DestinationPrefix '::/0' -NextHop '::' -RouteMetric 1 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
     }

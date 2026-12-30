@@ -35,7 +35,7 @@ try {
         throw 'The executable version does not match Cargo.toml.'
     }
 
-    $files = @('example.toml', 'README.md', 'LICENSE', 'NOTICE', 'protocol-capabilities.md')
+    $files = @('example.toml', 'README.md', 'TESTING.md', 'LICENSE', 'NOTICE', 'protocol-capabilities.md')
     foreach ($file in $files) {
         if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
             throw "Missing package input $file."
@@ -53,12 +53,14 @@ try {
     foreach ($file in $files) {
         Copy-Item -LiteralPath (Join-Path $root $file) -Destination $folder
     }
+    $dependencyLicense = 'LICENSE-meow-proxy'
+    Copy-Item -LiteralPath (Join-Path $root 'vendor/meow-proxy-0.33.3/LICENSE') -Destination (Join-Path $folder $dependencyLicense)
     if (!$SkipChecksums) {
-        $sums = foreach ($file in (@('tsu-lab.exe') + $files)) {
+        $sums = foreach ($file in (@('tsu-lab.exe', $dependencyLicense) + $files)) {
             $checksum = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $folder $file)
             "{0}  {1}" -f $checksum.Hash.ToLowerInvariant(), $file
         }
-        $sums | Set-Content -LiteralPath (Join-Path $folder 'SHA256SUMS') -Encoding Ascii
+        [IO.File]::WriteAllText((Join-Path $folder 'SHA256SUMS'), ($sums -join "`n") + "`n", [Text.Encoding]::ASCII)
     } else {
         Write-Warning 'SHA256SUMS omitted. This package has not passed checksum acceptance.'
     }

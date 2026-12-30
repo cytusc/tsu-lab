@@ -2245,8 +2245,6 @@ dependencies = [
 [[package]]
 name = "meow-proxy"
 version = "0.33.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "426c62ece48983fecf8a983e2e3d602d727b700789d91a58429a13452cbb0945"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -3795,6 +3793,8 @@ dependencies = [
  "hkdf 0.12.4",
  "meow-common",
  "meow-config",
+ "meow-proxy",
+ "meow-transport",
  "percent-encoding",
  "rand_core 0.6.4",
  "reqwest",

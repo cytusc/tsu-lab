@@ -24,6 +24,64 @@ pub struct Node {
 }
 type Result<T> = std::result::Result<T, &'static str>;
 
+pub fn io_failure(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    match error.kind() {
+        TimedOut => "dial timeout",
+        ConnectionRefused => "connection refused",
+        HostUnreachable | NetworkUnreachable => "network unreachable",
+        ConnectionReset | BrokenPipe | ConnectionAborted | UnexpectedEof => "connection closed",
+        AddrNotAvailable => "address unavailable",
+        PermissionDenied => "permission denied",
+        _ => "dial failed",
+    }
+}
+
+// meow 0.33.3 flattens transport errors into strings. Never return the payload.
+pub fn dial_failure(error: meow_common::MeowError) -> &'static str {
+    use meow_common::MeowError::*;
+    match error {
+        Io(e) => io_failure(&e),
+        Dns(_) => "DNS failed",
+        ProxyAuthFailed | NoAcceptableMethod => "proxy authentication failed",
+        Socks5ConnectFailed(_) | HttpConnectFailed(_) => "proxy target rejected",
+        NotSupported(_) | UdpNotSupported => "unsupported transport",
+        Config(_) => "invalid outbound configuration",
+        RelayHopFailed { source, .. } => dial_failure(*source),
+        Proxy(detail) => {
+            let message = detail
+                .strip_prefix("hysteria2 tcp connect: ")
+                .or_else(|| detail.strip_prefix("hysteria2 udp associate: "))
+                .or_else(|| detail.strip_prefix("anytls dial: "))
+                .or_else(|| detail.strip_prefix("anytls udp dial: "))
+                .unwrap_or(&detail);
+            let stage = message.split(':').next().unwrap_or_default();
+            match stage {
+                "tls handshake" | "tls" | "TLS" | "TLS error" => {
+                    let text = message.to_ascii_lowercase();
+                    if text.contains("certificate verify failed")
+                        || text.contains("certificate_verify_failed")
+                    {
+                        "TLS certificate verification failed"
+                    } else {
+                        "TLS handshake failed"
+                    }
+                }
+                "closed" => "proxy session closed",
+                "protocol" => "proxy protocol failed",
+                "quic" => "QUIC failed",
+                "http3" => "HTTP/3 failed",
+                "resolve" => "DNS failed",
+                "auth" => "proxy authentication failed",
+                "websocket handshake" => "WebSocket handshake failed",
+                "timeout" => "dial timeout",
+                _ => "proxy dial failed",
+            }
+        }
+        _ => "dial failed",
+    }
+}
+
 fn decoded(s: &str) -> Result<String> {
     let s: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let s = s.trim_end_matches('=');
@@ -122,10 +180,6 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
         .ok_or("missing server")?
         .trim_matches(['[', ']']);
     let port = u.port().filter(|p| *p != 0).ok_or("missing port")?;
-    let id = unquote(u.username())?;
-    if id.is_empty() {
-        return Err("missing identity");
-    }
     let mut q = HashMap::new();
     for (key, value) in u.query_pairs() {
         let key = key.into_owned();
@@ -148,7 +202,7 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
         return Err("unexpected password");
     }
     let id = unquote(u.username())?;
-    if id.is_empty() {
+    if id.is_empty() && !matches!(scheme, "socks" | "socks5") {
         return Err("missing identity");
     }
     let id = if scheme != "ss"
@@ -235,16 +289,24 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
         }
         "trojan" => {
             let network = get("type");
-            if !matches!(network, "" | "tcp" | "ws")
+            if !matches!(network, "" | "tcp" | "ws" | "grpc")
                 || !matches!(get("security"), "" | "tls")
-                || !get("alpn").is_empty()
-                || !get("fp").is_empty()
+                || !matches!(get("mode"), "" | "gun")
+                || (network != "grpc"
+                    && ["mode", "serviceName", "authority"]
+                        .iter()
+                        .any(|k| q.contains_key(*k)))
                 || q.keys().any(|key| {
                     !matches!(
                         key.as_str(),
                         "type"
+                            | "fp"
+                            | "serviceName"
+                            | "mode"
+                            | "authority"
                             | "security"
                             | "sni"
+                            | "alpn"
                             | "allowInsecure"
                             | "insecure"
                             | "host"
@@ -252,9 +314,22 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
                     )
                 })
             {
-                return Err("requires TLS over TCP or WS with supported options");
+                return Err("unsupported Trojan transport or options");
+            }
+            if !get("fp").is_empty() {
+                v["client-fingerprint"] = json!(get("fp"));
+            }
+            if network == "grpc" {
+                v["network"] = json!("grpc");
+                v["grpc-opts"] = json!({
+                    "grpc-service-name": get("serviceName"),
+                    "grpc-authority": get("authority"),
+                });
             }
             v["password"] = json!(id);
+            if !get("alpn").is_empty() {
+                v["alpn"] = json!(get("alpn").split(',').collect::<Vec<_>>());
+            }
             if !get("sni").is_empty() {
                 v["sni"] = json!(get("sni"));
             }
@@ -314,9 +389,10 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
             }
             let (username, password) = if let Some(password) = u.password() {
                 (unquote(u.username())?, unquote(password)?)
+            } else if id.is_empty() {
+                (String::new(), String::new())
             } else {
-                let raw = unquote(u.username())?;
-                let decoded = decoded(&raw)?;
+                let decoded = decoded(&id)?;
                 let (username, password) =
                     decoded.split_once(':').ok_or("invalid SOCKS credentials")?;
                 (username.to_owned(), password.to_owned())
@@ -492,8 +568,11 @@ pub fn parse(uris: &[String]) -> Result<Vec<Arc<Node>>> {
 pub fn parse_subscription(body: &str, allow_insecure_node_tls: bool) -> Result<Vec<Arc<Node>>> {
     let body = body.trim_start_matches('\u{feff}').trim();
     if let Ok(uris) = links(body)
-        && uris[0].split_once("://").is_some_and(|(scheme, _)| {
-            !scheme.is_empty() && scheme.bytes().all(|c| c.is_ascii_alphanumeric())
+        && !uris.iter().any(|line| line.starts_with("proxies:"))
+        && uris.iter().any(|line| {
+            line.split_once("://").is_some_and(|(scheme, _)| {
+                !scheme.is_empty() && scheme.bytes().all(|c| c.is_ascii_alphanumeric())
+            })
         })
     {
         return parse_specs(
@@ -658,29 +737,29 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
     let engine = if kind == "tsubasa" {
         Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
     } else {
-        if kind == "trojan"
-            && !v["alpn"].is_null()
-            && !v["alpn"].as_array().is_some_and(Vec::is_empty)
-        {
-            return Err("explicit Trojan ALPN unsupported");
-        }
         if v.get("udp").is_none() && v["flow"] != "xtls-rprx-vision" {
             v["udp"] = json!(true);
         }
         v["name"] = json!(name);
-        let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
-        Engine::Native(
-            meow_config::proxy_parser::parse_proxy(&m, false).map_err(|_| match kind.as_str() {
-                "ss" => "SS rejected",
-                "vless" => "VLESS rejected",
-                "vmess" => "VMess rejected",
-                "hysteria2" => "HY2 rejected",
-                "trojan" => "Trojan rejected",
-                "anytls" => "AnyTLS rejected",
-                "socks5" => "SOCKS rejected",
-                _ => "proxy rejected",
-            })?,
-        )
+        if kind == "trojan" && crate::trojan::extended(&v) {
+            Engine::Native(crate::trojan::build(&v, &name, host, port)?)
+        } else {
+            let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
+            Engine::Native(
+                meow_config::proxy_parser::parse_proxy(&m, false).map_err(|_| {
+                    match kind.as_str() {
+                        "ss" => "SS rejected",
+                        "vless" => "VLESS rejected",
+                        "vmess" => "VMess rejected",
+                        "hysteria2" => "HY2 rejected",
+                        "trojan" => "Trojan rejected",
+                        "anytls" => "AnyTLS rejected",
+                        "socks5" => "SOCKS rejected",
+                        _ => "proxy rejected",
+                    }
+                })?,
+            )
+        }
     };
     Ok(Node {
         name,
@@ -740,6 +819,13 @@ impl Node {
             Engine::Tsu(_) => true,
         }
     }
+    pub fn negotiated_udp(&self) -> Option<bool> {
+        match &self.engine {
+            Engine::Tsu(client) => client.negotiated_udp(),
+            Engine::Native(_) => None,
+        }
+    }
+
     pub async fn dial_udp(&self, host: &str, port: u16) -> Result<UdpTarget> {
         tokio::time::timeout(Duration::from_secs(18), async {
             match &self.engine {
@@ -767,7 +853,7 @@ impl Node {
                     p.dial_tcp(&m)
                         .await
                         .map(|s| Box::new(s) as Stream)
-                        .map_err(|_| "dial failed")
+                        .map_err(dial_failure)
                 }
                 Engine::Tsu(c) => c.dial(host, port).await,
             }
@@ -780,6 +866,69 @@ impl Node {
 #[cfg(test)]
 mod uri_spec_tests {
     use super::*;
+
+    #[test]
+    fn outbound_errors_never_return_adapter_messages() {
+        use meow_common::MeowError::*;
+        for (detail, expected) in [
+            ("hysteria2 tcp connect: quic: fixture", "QUIC failed"),
+            (
+                "hysteria2 udp associate: auth: fixture",
+                "proxy authentication failed",
+            ),
+            ("anytls dial: TLS error: fixture", "TLS handshake failed"),
+            (
+                "tls handshake: CERTIFICATE VERIFY FAILED fixture",
+                "TLS certificate verification failed",
+            ),
+            ("fixture", "proxy dial failed"),
+        ] {
+            assert_eq!(dial_failure(Proxy(detail.into())), expected);
+        }
+        assert_eq!(dial_failure(Dns("fixture".into())), "DNS failed");
+        assert_eq!(dial_failure(ProxyAuthFailed), "proxy authentication failed");
+        assert_eq!(
+            dial_failure(Io(std::io::ErrorKind::ConnectionRefused.into())),
+            "connection refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn trojan_validates_alpn_for_each_transport() {
+        let uri = "trojan://fixture@localhost:443?type=ws&path=%2Fws&alpn=http%2F1.1";
+        assert!(parse(&[uri.to_owned()]).is_ok());
+        assert!(parse(&[uri.replace("type=ws", "type=tcp")]).is_ok());
+        assert!(parse(&[uri.replace("http%2F1.1", "h2")]).is_err());
+        let yaml = "proxies:\n  - {type: trojan, name: demo, server: localhost, port: 443, password: fixture, network: ws, alpn: [http/1.1], ws-opts: {path: /ws}}";
+        assert!(parse_subscription(yaml, false).is_ok());
+        assert!(parse_subscription(&yaml.replace("http/1.1", "h2"), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn trojan_grpc_and_fingerprint_preserve_subscription_policy() {
+        let link = "trojan://fixture@localhost:443?type=grpc&mode=gun&serviceName=echo&authority=example.org&alpn=h2&fp=chrome&allowInsecure=1";
+        let spec = spec(link, false).unwrap();
+        assert_eq!(spec["grpc-opts"]["grpc-service-name"], "echo");
+        assert_eq!(spec["grpc-opts"]["grpc-authority"], "example.org");
+        assert_eq!(spec["client-fingerprint"], "chrome");
+        assert!(spec.get("skip-cert-verify").is_none());
+        let mut nodes = parse_subscription(link, false).unwrap();
+        Arc::get_mut(&mut nodes[0]).unwrap().pin().await.unwrap();
+        assert_eq!(nodes[0].kind, "trojan");
+        assert!(nodes[0].udp_capable());
+        let yaml = "proxies: [{name: demo, type: trojan, server: localhost, port: 443, password: fixture, network: grpc, grpc-opts: {grpc-service-name: echo}, client-fingerprint: chrome, alpn: [h2]}]";
+        assert!(parse_subscription(yaml, false).is_ok());
+        for bad in [
+            link.replace("mode=gun", "mode=multi"),
+            link.replace("echo", "bad%2Fpath"),
+            link.replace("example.org", "bad%40authority"),
+            link.replace("chrome", "unknown"),
+            link.replace("alpn=h2", "alpn=http/1.1"),
+            link.replace("alpn=h2", "alpn=h2,h2"),
+        ] {
+            assert!(parse_subscription(&bad, false).is_err());
+        }
+    }
 
     #[test]
     fn allow_insecure_uri_is_gated() {

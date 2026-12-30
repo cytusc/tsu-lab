@@ -151,7 +151,11 @@ impl Plan {
             tun_prefix: tun.prefix,
             gateway: tun.gateway,
             tun_subnet: tun.subnet(),
-            ipv6: if policy.ipv6_block { "block" } else { "direct" },
+            ipv6: match policy.ipv6 {
+                Some(crate::policy::Way::Block) => "block",
+                Some(crate::policy::Way::Proxy) => "proxy",
+                _ => "direct",
+            },
         })
     }
     pub async fn released() -> Result<()> {

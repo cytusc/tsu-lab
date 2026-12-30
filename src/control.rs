@@ -41,6 +41,7 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
             "active_connections":connections.len(),"total_connections":a.total_connections.load(Relaxed),
         },
         "udp_targets":s.current().is_some_and(|n| n.udp_capable()),
+        "udp_negotiated":s.current().and_then(|n| n.negotiated_udp()),
         "tun":a.tun,
         "protocol":s.current().map(|n|n.kind.clone()),
     }))
@@ -57,20 +58,42 @@ async fn fields(Shared(a): Shared<App>) -> Json<Value> {
         json!({"mode":if a.tun{"adapter"}else{"proxy"},"active":s.active,"socks_listen":a.listen,"nodes":s.nodes.iter().map(|n|&n.name).collect::<Vec<_>>(),"lanes":lanes,"names_enabled":names_enabled}),
     )
 }
-async fn measure(n: &Node) -> Value {
+enum Probe {
+    Default,
+    Protocol,
+    Dns,
+}
+
+async fn measure(n: &Node, mode: Probe) -> Value {
     let start = std::time::Instant::now();
-    let udp = matches!(n.kind.as_str(), "tsubasa" | "hysteria2");
+    let use_protocol =
+        matches!(mode, Probe::Protocol) || matches!(n.kind.as_str(), "tsubasa" | "hysteria2");
+    let dns = matches!(mode, Probe::Dns);
     let result = tokio::time::timeout(Duration::from_secs(3), async {
-        if udp {
-            n.dial("example.com", 443).await.is_ok()
+        if dns {
+            policy::probe_dns(n).await
+        } else if use_protocol {
+            n.dial("example.com", 443).await.map(drop)
         } else {
-            tokio::net::TcpStream::connect(&n.server).await.is_ok()
+            tokio::net::TcpStream::connect(&n.server)
+                .await
+                .map(drop)
+                .map_err(|error| nodes::io_failure(&error))
         }
     })
-    .await;
-    let ok = matches!(result, Ok(true));
-    json!({"name":n.name,"transport":n.kind,"ok":ok,"method":if udp{"协议"}else{"TCP"},
-        "timeout":result.is_err(),"rtt_ms":if ok{Some(start.elapsed().as_millis().max(1))}else{None}})
+    .await
+    .unwrap_or(Err("probe timeout"));
+    let ok = result.is_ok();
+    let method = if dns {
+        "DNS"
+    } else if use_protocol {
+        "协议"
+    } else {
+        "TCP"
+    };
+    json!({"name":n.name,"transport":n.kind,"ok":ok,"method":method,
+        "timeout":matches!(result, Err("probe timeout" | "dial timeout" | "handshake timeout" | "DNS timeout")),
+        "error":result.err(),"rtt_ms":if ok{Some(start.elapsed().as_millis().max(1))}else{None}})
 }
 
 async fn probe(
@@ -91,7 +114,13 @@ async fn probe(
         .cloned()
         .ok_or(Code::NOT_FOUND)?;
     let _permit = LIMIT.try_acquire().map_err(|_| Code::TOO_MANY_REQUESTS)?;
-    Ok(Json(measure(&node).await))
+    let mode = match q.get("payload").map(String::as_str) {
+        Some("dns") => Probe::Dns,
+        Some(_) => return Err(Code::BAD_REQUEST),
+        None if q.get("protocol").is_some_and(|value| value == "true") => Probe::Protocol,
+        None => Probe::Default,
+    };
+    Ok(Json(measure(&node, mode).await))
 }
 
 async fn list(Shared(a): Shared<App>) -> Json<Value> {
@@ -103,7 +132,7 @@ async fn list(Shared(a): Shared<App>) -> Json<Value> {
         let permits = permits.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire().await.unwrap();
-            let mut item = measure(&n).await;
+            let mut item = measure(&n, Probe::Default).await;
             item["server"] = json!(n.server);
             if item["ok"] == false {
                 item["rtt_ms"] = json!(0);
@@ -262,6 +291,29 @@ pub async fn run(listener: TcpListener, a: App) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protocol_probe_detects_socks_rejection_after_tcp_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("socks5://{}#fixture", listener.local_addr().unwrap());
+        let nodes = nodes::parse(&[uri]).unwrap();
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap());
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            peer.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            peer.write_all(&[5, 255]).await.unwrap();
+        });
+        let tcp = measure(&nodes[0], Probe::Default).await;
+        assert_eq!(tcp["ok"], true);
+        assert!(tcp["error"].is_null());
+        let protocol = measure(&nodes[0], Probe::Protocol).await;
+        assert_eq!(protocol["ok"], false);
+        assert_eq!(protocol["error"], "proxy authentication failed");
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn failed_refresh_and_duplicate_reorder_preserve_selection() {

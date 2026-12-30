@@ -7,6 +7,7 @@ mod nodes;
 mod policy;
 #[cfg(test)]
 mod tests;
+mod trojan;
 mod tsu;
 mod udp;
 use nodes::Node;
@@ -357,7 +358,11 @@ async fn launch() -> Result<()> {
     let stop = tun2proxy::CancellationToken::new();
     let app = Arc::new(Kernel {
         policy: Some(policy.clone()),
-        egress: Default::default(),
+        egress: std::sync::RwLock::new(if tun && !managed {
+            direct::before_tun()
+        } else {
+            None
+        }),
         connections: Default::default(),
         total_connections: 0.into(),
         refreshing: Default::default(),
@@ -375,6 +380,10 @@ async fn launch() -> Result<()> {
         let mut options = tun2proxy::Args::default();
         options
             .setup(!managed)
+            .ipv6_enabled(matches!(
+                policy.ipv6,
+                Some(policy::Way::Proxy | policy::Way::Block)
+            ))
             .proxy(
                 format!("socks5://{listen}")
                     .parse()
@@ -386,6 +395,15 @@ async fn launch() -> Result<()> {
             .first()
             .map(|ip| std::net::IpAddr::V4(*ip))
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)));
+        if !managed && policy.domestic && policy.names_auto {
+            for server in policy::DOMESTIC_DNS {
+                options.bypass(
+                    format!("{server}/32")
+                        .parse()
+                        .map_err(|_| "invalid DNS bypass")?,
+                );
+            }
+        }
         if let Some(plan) = &plan {
             options.tun(plan.name.clone());
         } else if !tun_name.is_empty() {

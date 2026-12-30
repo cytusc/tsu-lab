@@ -4,6 +4,100 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use serde_json::json;
+
+#[tokio::test]
+async fn mixed_subscription_with_banner_and_anonymous_socks() {
+    let body = "流量说明\ninvalid\nsocks5://127.0.0.1:1080#local\nsocks://[::1]:1081#v6";
+    for source in [body.to_owned(), STANDARD.encode(body)] {
+        let nodes = parse_subscription(&source, false).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].kind, "socks5");
+        assert_eq!(nodes[1].server, "[::1]:1081");
+    }
+    for uri in ["socks://:pass@localhost:1080", "trojan://localhost:443"] {
+        assert!(parse(&[uri.to_owned()]).is_err());
+    }
+    let yaml = "note: |\n  socks5://localhost:9999\nproxies:\n  - {name: test, type: socks5, server: localhost, port: 1080}";
+    assert_eq!(parse_subscription(yaml, false).unwrap()[0].name, "test");
+}
+
+#[tokio::test]
+async fn ipv6_route_modes() {
+    use crate::policy::{Policy, Way};
+    for (mode, expected) in [
+        ("proxy", Way::Proxy),
+        ("block", Way::Block),
+        ("direct", Way::Direct),
+    ] {
+        let doc = format!("[route]\nipv6 = '{mode}'").parse().unwrap();
+        let policy = Policy::load(&doc, &[], std::path::Path::new(".")).unwrap();
+        assert_eq!(policy.decide("::1").await, expected);
+    }
+}
+
+pub(crate) fn direct_kernel() -> crate::Kernel {
+    let doc = "[route]\ndirect = ['127.0.0.0/8']\nipv6 = 'direct'"
+        .parse()
+        .unwrap();
+    let policy = crate::policy::Policy::load(&doc, &[], std::path::Path::new(".")).unwrap();
+    crate::Kernel {
+        policy: Some(std::sync::Arc::new(policy)),
+        egress: Default::default(),
+        connections: Default::default(),
+        total_connections: 0.into(),
+        refreshing: Default::default(),
+        state: tokio::sync::RwLock::new(crate::State {
+            nodes: vec![],
+            active: String::new(),
+            subscription: String::new(),
+            updated: String::new(),
+            refresh_result: None,
+        }),
+        up: 0.into(),
+        down: 0.into(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        control: "127.0.0.1:0".parse().unwrap(),
+        tun: false,
+        allow_insecure_node_tls: false,
+        stop: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn direct_loopback_without_managed_interface() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+    let mut app = direct_kernel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for host in ["127.0.0.1", "::1"] {
+            assert!(matches!(
+                app.route(host, 80).await,
+                crate::RouteDecision::Direct
+            ));
+            let listener = TcpListener::bind((host, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut tcp = crate::direct::tcp(&app, host, port).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            tcp.write_u8(42).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 42);
+            let echo = UdpSocket::bind((host, 0)).await.unwrap();
+            let port = echo.local_addr().unwrap().port();
+            let udp = crate::direct::udp(&app, host, port).await.unwrap();
+            udp.send(b"ok").await.unwrap();
+            let mut buf = [0; 2];
+            let (_, src) = echo.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ok");
+            echo.send_to(b"hi", src).await.unwrap();
+            udp.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hi");
+        }
+    })
+    .await
+    .unwrap();
+    app.tun = true;
+    assert!(crate::direct::udp(&app, "127.0.0.1", 53).await.is_err());
+}
+
 #[tokio::test]
 async fn managed_aliases_are_checked_and_preserved() {
     let entries = vec![
@@ -148,7 +242,8 @@ async fn imports_existing_tls_transports_and_normalizes_ipv6_endpoints() {
         parse_subscription(yaml, false).unwrap()[0].server,
         "[::1]:443"
     );
-    assert!(parse_subscription("trojan://fixture@example.invalid:443?alpn=h2", false).is_err());
+    assert!(parse_subscription("trojan://fixture@example.invalid:443?alpn=h2", false).is_ok());
+    assert!(parse_subscription("trojan://fixture@example.invalid:443?alpn=h2,,h3", false).is_err());
     let node = parse_subscription(
         "anytls://fixture@example.invalid:443?allowInsecure=1",
         false,
@@ -175,8 +270,9 @@ fn uri_mixed_subscription_filters_unsupported_entries() {
          hy2://fixture@example.org:443?sni=example.org&obfs=salamander&obfs-password=obfs&mport=20000-30000&insecure=1#obfs\n\
          trojan://fixture@example.org:443?sni=example.org&type=ws&host=example.org&path=%2Ftr&allowInsecure=1#trojan-ws\n\
          anytls://fixture@example.org:443?sni=example.org&security=tls&type=tcp&packetEncoding=xudp&packet_encoding=xudp&allowInsecure=1&insecure=1&udp=true#anytls\n\
+         trojan://fixture@example.org:443?type=grpc&serviceName=test&fp=chrome#grpc-trojan\n\
          socks://{socks}@example.org:1080#socks\n\
-         trojan://fixture@example.org:443?type=grpc&serviceName=test#unsupported\n",
+         trojan://fixture@example.org:443?type=grpc&serviceName=test&mode=multi#unsupported\n",
         STANDARD.encode(
             json!({"ps":"vm-ws","add":"example.org","port":"443","id":id,"net":"ws","tls":"","path":"/socket","host":"example.org"})
                 .to_string()
@@ -195,10 +291,11 @@ fn uri_mixed_subscription_filters_unsupported_entries() {
             "hysteria2",
             "trojan",
             "anytls",
+            "trojan",
             "socks5",
         ]
     );
-    assert_eq!(nodes.len(), 10);
+    assert_eq!(nodes.len(), 11);
 }
 
 #[test]

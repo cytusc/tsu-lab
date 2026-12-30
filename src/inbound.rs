@@ -165,32 +165,10 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
                     "blocked by policy",
                 ));
             }
-            crate::RouteDecision::Direct => {
-                let egress = *app.egress.read().unwrap();
-                match (app.policy.clone(), egress) {
-                    (Some(policy), Some(egress)) => match policy.resolve_domestic(&host).await {
-                        Some(ips) => {
-                            let mut stream = None;
-                            let mut last = String::from("no address");
-                            for ip in ips {
-                                match crate::direct::tcp(egress, ip, port).await {
-                                    Ok(s) => {
-                                        stream = Some(s);
-                                        break;
-                                    }
-                                    Err(error) => last = error.to_string(),
-                                }
-                            }
-                            match stream {
-                                Some(s) => Ok((Box::new(s) as Stream, None)),
-                                None => Err(last),
-                            }
-                        }
-                        None => Err("domestic resolution failed".into()),
-                    },
-                    _ => Err("direct egress unavailable".into()),
-                }
-            }
+            crate::RouteDecision::Direct => crate::direct::tcp(&app, &host, port)
+                .await
+                .map(|stream| (Box::new(stream) as Stream, None))
+                .map_err(|error| error.to_string()),
             crate::RouteDecision::Node { node, host } => node
                 .dial(&host, port)
                 .await

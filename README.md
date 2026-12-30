@@ -4,7 +4,7 @@
 
 独立 Rust 实验客户端。以 [Yamabiko 312.25-perf.3](https://github.com/cytusc/yamabiko/commit/7af65b621be2a6929be8b29e3c6fcbbc6eaa0320) 为 Git 历史基线，线协议参照 [Tsubasa 312.25-perf.3](https://github.com/cytusc/tsubasa/commit/09bcc544f0adc833abf85c6519a5a369aab88b06)。沿用 [LICENSE](LICENSE) 与 [NOTICE](NOTICE) 的非商业条款。第三方组件按各自许可证使用。
 
-这是开发中的客户端，保留现有 Go 服务端。Rust 进程内直接运行协议适配器。七类订阅适配器来自 MIT 许可的 meow-config / meow-common 0.33.3，虚拟网卡接入使用 tun2proxy 0.8.10。依赖中包括 BoringSSL 等原生库。
+这是开发中的客户端，保留现有 Go 服务端。Rust 进程内直接运行协议适配器。七类订阅适配器来自 MIT 许可的 meow-config、meow-common、meow-proxy 和 meow-transport 0.33.3，虚拟网卡接入使用 tun2proxy 0.8.10。[本地固定的 meow-proxy](vendor/README.md) 包含 Hysteria2 域名回包修复。依赖中包括 BoringSSL 等原生库。
 
 | 出站 | 已实现的范围 |
 | --- | --- |
@@ -12,12 +12,14 @@
 | VLESS | 链接和 Mihomo YAML 支持 TCP、WS、gRPC gun，TLS 或 REALITY + Vision，支持 `allowInsecure` |
 | Hysteria2 | QUIC、密码认证、SNI、端口跳跃、SHA-256 指纹、Salamander/Gecko 混淆；支持链接和 Mihomo YAML |
 | Shadowsocks | 显式百分号编码或 SIP002 用户信息。Mihomo YAML 支持 AES-GCM 和 ChaCha20-Poly1305 |
-| Trojan | TCP 或 WS + TLS 链接和 YAML，支持 `allowInsecure`。使用依赖默认 ALPN |
+| Trojan | TCP、WS、gRPC Gun，支持 TLS、SNI、客户端指纹与显式 ALPN。WS 使用 `http/1.1`，gRPC 使用 `h2`，TCP 可指定协议列表 |
 | AnyTLS | TLS 和密码认证，支持链接和 YAML，支持 `allowInsecure`，依赖管理会话池 |
-| SOCKS5 | `socks://` 或 `socks5://` 链接（Base64 凭据）和 Mihomo YAML |
+| SOCKS5 | `socks://` 或 `socks5://` 链接（无认证、用户名密码或 Base64 凭据）和 Mihomo YAML |
 | Tsubasa | Rust v2 UDP 基础流，Argon2id、X25519、HKDF、AES-GCM、路径反馈、流窗口、重传和接收端 FEC |
 
-Tsubasa 每条 TCP 连接单独握手，使用一条路径，协商 CapStream。仅适用于允许基础 v2 流的服务端。多路径、混合后量子握手、312 短头、UDP 目标、发送端 FEC 和会话复用列在路线图中。接收 FEC 每条带最多 256 个数据包，修复符号上限为 `2*k+8`。
+Trojan 的 URI 可使用 `fp`、`alpn`，gRPC 还支持 `serviceName`、`authority` 和 `mode=gun`。YAML 对应 `client-fingerprint`、`alpn` 列表和 `grpc-opts` 下的 `grpc-service-name`、`grpc-authority`。不支持 Multi 模式或与传输冲突的 ALPN。扩展路径拒绝未接入的 ECH、证书固定、其他拨号器和网卡选项，避免静默忽略限制。
+
+Tsubasa TCP 按节点复用单路径会话，每个会话最多承载 32 条并发流，满载时再建立会话。待确认帧清空且没有活动流时，空闲约 20 秒回收会话。服务端需要支持 v2 和 CapStream。UDP 目标仍使用独立会话并要求 CapDatagram。多路径、混合后量子握手、312 短头和发送端 FEC 见路线图。接收 FEC 每条带最多 256 个数据包，修复符号上限为 `2*k+8`。
 
 ## 在 Windows 构建
 
@@ -35,14 +37,14 @@ target\debug\tsu-lab.exe -config yamabiko.toml
 
 仅在首次使用时复制模板，随后替换演示节点。配置含凭据，限制为当前用户可读。支持逐行 URI、标准或 URL-safe Base64，以及 Clash/Mihomo YAML 的顶层 `proxies` 列表。YAML 中的代理组、规则和外部 provider 不参与导入。订阅会跳过不支持的条目，但至少需要一个有效节点；重复且值相同的查询参数会合并，冲突参数仍会拒绝。环境变量 `TSULAB_SUBSCRIPTION` 优先于 `[subscription].url`，订阅取代 `nodes` 数组。订阅下载仅允许 HTTPS 或本机回环 HTTP，并禁止重定向。
 
-出站默认校验证书。只有本地 TOML 显式设置 `[subscription].allow-insecure-node-tls = true` 时，订阅 URI 的 `allowInsecure`/`insecure` 或 YAML 节点的 `skip-cert-verify` 才生效；本地 `nodes` 中的 URI 按显式配置生效。订阅下载始终校验证书。所有出站当前只转发 TCP 目标。
+出站默认校验证书。只有本地 TOML 显式设置 `[subscription].allow-insecure-node-tls = true` 时，订阅 URI 的 `allowInsecure`/`insecure` 或 YAML 节点的 `skip-cert-verify` 才生效；本地 `nodes` 中的 URI 按显式配置生效。订阅下载始终校验证书。原生出站能否转发 UDP 取决于适配器与节点配置。`/status` 的 `udp_targets` 表示客户端支持，`udp_negotiated` 表示 Tsubasa 最近一次成功握手的服务端协商结果，尚未握手或其他协议返回 `null`。
 
 `--help` 和 `--version` 无需配置文件。`--check` 在本地校验监听、模式和节点构造。配置订阅时仅检查本地配置和 URL，启动时才下载并校验订阅节点与 `active`。检查模式无需监听、DNS 或网络。配置文件缺失、TOML 格式或字段类型错误、节点无效和监听失败均返回非零退出码。
 配置路径相对于启动进程的工作目录解析，也可传入绝对路径。
 
 ## 隔离使用
 
-默认使用本机 19360 端口提供 SOCKS5 CONNECT 和 HTTP CONNECT，19361 端口用于控制。只接受回环地址。控制接口无本地用户认证，仅用于可信单用户机器。不要把端口转发到其他设备。
+默认使用本机 19360 端口提供 SOCKS5 CONNECT、UDP ASSOCIATE 和 HTTP CONNECT，19361 端口用于控制。只接受回环地址。控制接口无本地用户认证，仅用于可信单用户机器。不要把端口转发到其他设备。
 
 ```bat
 curl.exe --proxy socks5h://127.0.0.1:19360 https://example.org/
@@ -60,10 +62,16 @@ curl.exe -X POST http://127.0.0.1:19361/subscription
 `GET /subscription` 保留 `url`、`nodes`、`updated`，并提供 `configured`、`effective_nodes`、`refreshing`、`last_result`、`active_valid`。`updated` 是本进程最近一次成功 POST 刷新的 Unix 秒字符串，首次刷新成功前为空。`last_result` 为 `null`、`success` 或 `failed`。并发或 adapter 模式的 `409` 不覆盖上次结果。接口仅报告是否配置订阅。
 
 - `/healthz` 报告控制服务存活。`/status` 提供版本、节点、流量及活动和累计连接数。`/connections` 包含仍在转发的连接，换节点前的连接可以继续结束。`/config/fields` 报告生效的运行模式和配置字段。
+- `GET /probe?index=0` 按零基序号探测，默认对 Tsubasa 和 Hysteria2 使用协议拨号，其他节点检查 TCP。加 `&protocol=true` 可对指定节点执行到 `example.com:443` 的协议拨号。探测限时 3 秒，`error` 返回固定错误类别或 `null`。成功表示拨号返回，实际 HTTPS 载荷需单独验证。
+- `GET /probe?index=0&payload=dns` 通过该节点向 `8.8.8.8:53` 发送一次 TCP DNS 查询，要求收到与 `example.com` 匹配的 A 记录。该模式优先于 `protocol=true`，不读取 DNS 缓存。出口限制 TCP 53 时也会失败。
+- `[names]` 的 `enabled = false` 会关闭自动国内域名判断和代理出口的预解析，域名传给出站处理。显式直连仍需解析。开启时，同一出口的同名并发查询共享结果，切换到不同出口后独立解析。
 - `/nodes` 对 TCP 出站测试到服务器的 TCP 连接。Hysteria2 和 Tsubasa 尝试打开到 `example.com:443` 的流。此结果用于观察节点连接情况，完整目标接入需要独立互通验证。
 - `/names` 报告未启用，`/logs` 暂无历史。配置写回、专用分流、应用规则、受管 DNS 和网关功能仍待实现。
 - 使用 Ctrl+C 或 `curl.exe -X POST http://127.0.0.1:19361/quit` 退出。
-- mode = "adapter" 会通过 tun2proxy 设置系统路由和虚拟 DNS，需要管理员权限及 Windows 的 wintun.dll。当前仅接受 IP 字面量节点，用旁路路由防止递归。开启后禁止在线更新订阅。此模式未完成实机验证，默认使用 proxy。
+- mode = "adapter" 会通过 tun2proxy 设置系统路由和虚拟 DNS，需要管理员权限及 Windows 的 wintun.dll。域名节点在启动前固定到 IPv4，再配置旁路路由。开启后禁止在线更新订阅。此模式未完成实机验证，默认使用 proxy。
+- 普通代理使用系统路由直连。Windows TUN 的 IPv4 直连绑定启动前的出口网卡，无法确定出口时拒绝直连。非 Windows TUN 尚不支持绑定直连。
+- `[route]` 的 `ipv6` 可选 `"direct"`、`"proxy"`、`"block"`。后两项要求 TUN 接管 IPv6。未指定时沿用系统 IPv6 路由，本地代理收到的 IPv6 目标默认走代理。域名预解析优先查询 A。收到有效空结果后，仅在当前出口允许 IPv6 时向同一解析器查询 AAAA。普通代理的 TCP 域名直连在 IPv4 连接失败或 250 ms 后仍未成功时，也会尝试允许的 IPv6 直连，优先使用先成功的连接。该竞速不用于 TUN、UDP 或代理节点。国内 IP 判定沿用 IPv4 表。
+- Hysteria2 在关闭预解析时可由服务端解析 UDP 域名目标。若回包来源与本次关联的域名和端口完全一致，客户端沿用原 SOCKS5 地址头。
 - Windows x64 MSVC 为本地验收平台。Linux AMD64、ARM64 及其他平台尚待构建和运行验证。
 
 ## Windows x64 独立包
