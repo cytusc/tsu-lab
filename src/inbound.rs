@@ -230,7 +230,7 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         mut w: impl AsyncWriteExt + Unpin,
         n: &std::sync::atomic::AtomicU64,
     ) -> io::Result<()> {
-        let mut buf = vec![0; 32768];
+        let mut buf = vec![0; 65536];
         loop {
             let size = r.read(&mut buf).await?;
             if size == 0 {
@@ -258,6 +258,7 @@ pub async fn run(listener: TcpListener, app: App) -> io::Result<()> {
     loop {
         let permit = limit.clone().acquire_owned().await.unwrap();
         let (c, _) = listener.accept().await?;
+        let _ = c.set_nodelay(true);
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;

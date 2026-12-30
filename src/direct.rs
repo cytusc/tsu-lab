@@ -164,7 +164,10 @@ async fn connect_all(
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
         };
         match result {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(error) => last = error,
         }
     }

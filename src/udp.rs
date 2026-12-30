@@ -283,7 +283,7 @@ pub async fn associate(
                 }
                 if !flows.contains_key(key) {
                     if flows.len()>=32 {continue;}
-                    let (tx,rx)=mpsc::channel(8);
+                    let (tx,rx)=mpsc::channel(64);
                     flows.insert(key.to_vec(),tx);
                     tasks.spawn(route_flow(router.clone(),m,key.to_vec(),socket.clone(),rx));
                 }

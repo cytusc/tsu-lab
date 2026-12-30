@@ -18,6 +18,10 @@ const MAX_STREAMS: usize = 32;
 const CONNECTION_WINDOW: u64 = MAX_STREAMS as u64 * RECEIVE_WINDOW;
 const RETRY: Duration = Duration::from_millis(600);
 const IDLE: Duration = Duration::from_secs(20);
+const MAX_INFLIGHT_DATA: usize = 128;
+const MAX_INFLIGHT_TOTAL: usize = 192;
+const MAX_RECV_BATCH: usize = 32;
+const MAX_REUSABLE_FRAMES: usize = 64;
 
 pub(super) struct Channel {
     pub tx: mpsc::Sender<Request>,
@@ -61,7 +65,7 @@ struct Flow {
 
 impl Flow {
     fn new(id: u64, credit: u64, slot: OwnedSemaphorePermit) -> (Self, RelayStream) {
-        let (local, pipe) = tokio::io::duplex(128 * 1024);
+        let (local, pipe) = tokio::io::duplex(512 * 1024);
         let (cancel, wait) = oneshot::channel();
         let stream = RelayStream {
             pipe: local,
@@ -337,7 +341,7 @@ impl Session {
         let mut pending: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut pn = 0u64;
         let mut next = 1u64;
-        let mut input = [0; 1024];
+        let mut input = [0; 1200];
         let mut wire = [0; 4096];
         let mut seen = BTreeSet::new();
         let mut stripes = crate::fec::Stripes::default();
@@ -348,10 +352,10 @@ impl Session {
         let mut recovered: Vec<Vec<u8>> = Vec::new();
         let mut report = Vec::new();
         let mut ack = Vec::new();
-        // Keep one acknowledged frame buffer per session for the next upload.
-        let mut reusable_frame = Vec::new();
+        // Pool acknowledged frame buffers per session to avoid per-packet allocations under load.
+        let mut reusable_frames: Vec<Vec<u8>> = Vec::new();
         let mut accepting = true;
-        let mut frame = Vec::with_capacity(1100);
+        let mut frame = Vec::with_capacity(1280);
         let mut idle_since = None;
         loop {
             streams.flows.retain(|s| !(s.remote_eof && s.eof));
@@ -369,7 +373,7 @@ impl Session {
             let mut opened = None;
             frame.clear();
             tokio::select! {
-                request = requests.recv(), if accepting && streams.flows.len() < MAX_STREAMS && pending.len() < 16 => {
+                request = requests.recv(), if accepting && streams.flows.len() < MAX_STREAMS && pending.len() < MAX_INFLIGHT_DATA => {
                     let Some(request) = request else {
                         accepting = false;
                         continue;
@@ -380,7 +384,7 @@ impl Session {
                     let stream = streams.open(&request.addr, request.slot, &mut frame);
                     opened = Some((request.reply, stream));
                 }
-                event = poll_fn(|cx| streams.poll(cx, &mut input, pending.len() < 16)), if !streams.flows.is_empty() && pending.len() < 64 => {
+                event = poll_fn(|cx| streams.poll(cx, &mut input, pending.len() < MAX_INFLIGHT_DATA)), if !streams.flows.is_empty() && pending.len() < MAX_INFLIGHT_TOTAL => {
                     streams.handle(event, &input, &mut frame);
                 }
                 _ = tokio::time::sleep_until(timer), if !pending.is_empty() => {
@@ -404,117 +408,130 @@ impl Session {
                     }
                 }
                 size = self.socket.recv(&mut wire) => {
-                    let Some((raw, range)) = self.open(&wire[..size?]) else {
-                        continue;
-                    };
-                    let mut p = &raw[range];
-                    if p.first() == Some(&0) {
-                        p = &p[1..];
-                        let len = uv(&mut p)?;
-                        let mut feedback = take(&mut p, len)?;
-                        if feedback.first() == Some(&15) {
-                            return Err(invalid());
-                        }
-                        if feedback.first() == Some(&13) {
-                            feedback = &feedback[1..];
-                            let top = uv(&mut feedback)?;
-                            uv(&mut feedback)?;
-                            let gap = uv(&mut feedback)?;
-                            if top > pn || gap > top + 1 {
-                                return Err(invalid());
-                            }
-                            let before = pending.len();
-                            let cutoff = top + 1 - gap;
-                            while pending.first_key_value().is_some_and(|(&seq, _)| seq < cutoff) {
-                                let (_, frame) = pending.pop_first().unwrap();
-                                if frame.capacity() > reusable_frame.capacity() {
-                                    reusable_frame = frame;
-                                }
-                            }
-                            if pending.len() < before {
-                                retries = 0;
-                                timer = Instant::now() + Duration::from_millis(600)
-                            }
-                        }
-                    }
-                    if p.is_empty() {
-                        continue;
-                    }
-                    // Borrow the incoming plaintext. Only FEC recovery enqueues owned packets.
-                    let mut incoming = Some(p);
+                    let mut next_size = size?;
+                    let mut needs_ack = false;
+                    let mut handled = 0;
                     loop {
-                        let rebuilt;
-                        let packet = if let Some(packet) = incoming.take() {
-                            packet
-                        } else if let Some(packet) = recovered.pop() {
-                            rebuilt = packet;
-                            rebuilt.as_slice()
-                        } else {
-                            break;
-                        };
-                        let mut p = packet;
-                        let seq = uv(&mut p)?;
-                        let below = uv(&mut p)?;
-                        if seq == 0 || seq > next + 8192 || below > seq {
-                            continue;
-                        }
-                        largest = largest.max(seq);
-                        base = base.max(seq - below);
-                        stripes.advance(base);
-                        next = next.max(base);
-                        if seq < next || !seen.insert(seq) {
-                            continue;
-                        }
-                        while !p.is_empty() {
-                            match take(&mut p, 1)?[0] {
-                                ty @ (1 | 3 | 4 | 14) => streams.process(ty, &mut p)?,
-                                6 => {}
-                                9 => {
-                                    for _ in 0..3 {
-                                        uv(&mut p)?;
+                        if let Some(mut p) = self.open(&mut wire[..next_size]) {
+                            if p.first() == Some(&0) {
+                                p = &p[1..];
+                                let len = uv(&mut p)?;
+                                let mut feedback = take(&mut p, len)?;
+                                if feedback.first() == Some(&15) {
+                                    return Err(invalid());
+                                }
+                                if feedback.first() == Some(&13) {
+                                    feedback = &feedback[1..];
+                                    let top = uv(&mut feedback)?;
+                                    uv(&mut feedback)?;
+                                    let gap = uv(&mut feedback)?;
+                                    if top > pn || gap > top + 1 {
+                                        return Err(invalid());
+                                    }
+                                    let before = pending.len();
+                                    let cutoff = top + 1 - gap;
+                                    while pending.first_key_value().is_some_and(|(&seq, _)| seq < cutoff) {
+                                        let (_, frame) = pending.pop_first().unwrap();
+                                        if reusable_frames.len() < MAX_REUSABLE_FRAMES {
+                                            reusable_frames.push(frame);
+                                        }
+                                    }
+                                    if pending.len() < before {
+                                        retries = 0;
+                                        timer = Instant::now() + RETRY;
                                     }
                                 }
-                                11 => {
-                                    let index = uv(&mut p)?;
-                                    let delta = uv(&mut p)?;
-                                    let first = seq.checked_sub(delta).ok_or_else(invalid)?;
-                                    if first >= base {
-                                        recovered.extend(stripes.member(first, index, packet)?);
+                            }
+                            if !p.is_empty() {
+                                // Borrow the incoming plaintext. Only FEC recovery enqueues owned packets.
+                                let mut incoming = Some(p);
+                                loop {
+                                    let rebuilt;
+                                    let packet = if let Some(packet) = incoming.take() {
+                                        packet
+                                    } else if let Some(packet) = recovered.pop() {
+                                        rebuilt = packet;
+                                        rebuilt.as_slice()
+                                    } else {
+                                        break;
+                                    };
+                                    let mut p = packet;
+                                    let seq = uv(&mut p)?;
+                                    let below = uv(&mut p)?;
+                                    if seq == 0 || seq > next + 8192 || below > seq {
+                                        continue;
+                                    }
+                                    largest = largest.max(seq);
+                                    base = base.max(seq - below);
+                                    stripes.advance(base);
+                                    next = next.max(base);
+                                    if seq < next || !seen.insert(seq) {
+                                        continue;
+                                    }
+                                    while !p.is_empty() {
+                                        match take(&mut p, 1)?[0] {
+                                            ty @ (1 | 3 | 4 | 14) => streams.process(ty, &mut p)?,
+                                            6 => {}
+                                            9 => {
+                                                for _ in 0..3 {
+                                                    uv(&mut p)?;
+                                                }
+                                            }
+                                            11 => {
+                                                let index = uv(&mut p)?;
+                                                let delta = uv(&mut p)?;
+                                                let first = seq.checked_sub(delta).ok_or_else(invalid)?;
+                                                if first >= base {
+                                                    recovered.extend(stripes.member(first, index, packet)?);
+                                                }
+                                            }
+                                            kind @ (7 | 20) => recovered.extend(stripes.repair(&mut p, kind == 20, base, seq)?),
+                                            _ => return Err(invalid()),
+                                        }
                                     }
                                 }
-                                kind @ (7 | 20) => recovered.extend(stripes.repair(&mut p, kind == 20, base, seq)?),
-                                _ => return Err(invalid()),
+                                while let Some(seq) = seen.first().copied().filter(|seq| *seq <= next) {
+                                    seen.pop_first();
+                                    if seq == next {
+                                        next += 1;
+                                    }
+                                }
+                                needs_ack = true;
                             }
                         }
-                    }
-                    drop(raw);
-                    while let Some(seq) = seen.first().copied().filter(|seq| *seq <= next) {
-                        seen.pop_first();
-                        if seq == next {
-                            next += 1;
+                        handled += 1;
+                        if handled >= MAX_RECV_BATCH {
+                            break;
+                        }
+                        match self.socket.try_recv(&mut wire) {
+                            Ok(n) => next_size = n,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
                         }
                     }
-                    report.clear();
-                    report.push(13);
-                    put(&mut report, largest);
-                    put(&mut report, 0);
-                    put(&mut report, largest + 1 - next);
-                    if next <= largest {
-                        stripes.report(&mut report, largest, next)
-                    } else {
-                        report.push(0)
+                    if needs_ack {
+                        report.clear();
+                        report.push(13);
+                        put(&mut report, largest);
+                        put(&mut report, 0);
+                        put(&mut report, largest + 1 - next);
+                        if next <= largest {
+                            stripes.report(&mut report, largest, next)
+                        } else {
+                            report.push(0)
+                        }
+                        ack.clear();
+                        ack.push(0);
+                        put(&mut ack, report.len() as u64);
+                        ack.extend_from_slice(&report);
+                        self.send(&ack).await?;
                     }
-                    ack.clear();
-                    ack.push(0);
-                    put(&mut ack, report.len() as u64);
-                    ack.extend_from_slice(&report);
-                    self.send(&ack).await?;
                 }
             }
             streams.update_window(&mut frame);
             if !frame.is_empty() {
                 pn += 1;
-                let mut packet = std::mem::take(&mut reusable_frame);
+                let mut packet = reusable_frames.pop().unwrap_or_default();
                 packet.clear();
                 put(&mut packet, pn);
                 put(

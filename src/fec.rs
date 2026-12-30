@@ -1,11 +1,11 @@
 //! Tsubasa baseline stream stripes. Layout and field arithmetic follow
 //! tsubasa/internal/{stream/stripe,fec/block,fec/gf}.go at 09bcc544.
 use crate::tsu::{invalid, put, take, uv};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::OnceLock};
 
 const MAX_PACKETS: usize = 256;
 
-fn mul(mut x: u8, mut y: u8) -> u8 {
+const fn mul_slow(mut x: u8, mut y: u8) -> u8 {
     let mut out = 0;
     while y != 0 {
         if y & 1 != 0 {
@@ -16,12 +16,49 @@ fn mul(mut x: u8, mut y: u8) -> u8 {
     }
     out
 }
+
+fn gf_tables() -> &'static (Box<[[u8; 256]; 256]>, [u8; 256]) {
+    static TABLES: OnceLock<(Box<[[u8; 256]; 256]>, [u8; 256])> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut mul = Box::new([[0u8; 256]; 256]);
+        let mut inv = [0u8; 256];
+        for a in 0..256 {
+            for b in 0..256 {
+                let prod = mul_slow(a as u8, b as u8);
+                mul[a][b] = prod;
+                if prod == 1 {
+                    inv[a] = b as u8;
+                }
+            }
+        }
+        (mul, inv)
+    })
+}
+
+#[inline]
+fn mul(x: u8, y: u8) -> u8 {
+    gf_tables().0[x as usize][y as usize]
+}
+
+#[inline]
+fn inv(x: u8) -> Option<u8> {
+    let v = gf_tables().1[x as usize];
+    (v != 0).then_some(v)
+}
+
 fn add(dst: &mut [u8], src: &[u8], scale: u8) {
     if scale == 0 {
         return;
     }
-    for (a, b) in dst.iter_mut().zip(src) {
-        *a ^= mul(*b, scale);
+    if scale == 1 {
+        for (a, &b) in dst.iter_mut().zip(src) {
+            *a ^= b;
+        }
+        return;
+    }
+    let row = &gf_tables().0[scale as usize];
+    for (a, &b) in dst.iter_mut().zip(src) {
+        *a ^= row[b as usize];
     }
 }
 fn coefficients(seed: u32, row: &mut [u8]) {
@@ -94,9 +131,7 @@ impl Stripe {
             let Some(i) = row[..n].iter().position(|b| *b != 0) else {
                 continue;
             };
-            let inv = (1..=255)
-                .find(|b| mul(*b, row[i]) == 1)
-                .ok_or_else(invalid)?;
+            let inv = inv(row[i]).ok_or_else(invalid)?;
             for v in &mut row {
                 *v = mul(*v, inv);
             }

@@ -363,7 +363,9 @@ impl Session {
         })
         .await?;
         socket.connect(remote).await?;
-        socket2::SockRef::from(&socket).set_recv_buffer_size(4 << 20)?;
+        let sock_ref = socket2::SockRef::from(&socket);
+        sock_ref.set_recv_buffer_size(4 << 20)?;
+        let _ = sock_ref.set_send_buffer_size(4 << 20);
         let root = Hkdf::from_prk(psk).unwrap();
         let hs = |bind: &[u8]| key(&root, b"tsubasa-handshake-v1|", bind);
         let mut buf = [0; 2048];
@@ -474,33 +476,32 @@ impl Session {
         self.socket.send(wire).await?;
         Ok(())
     }
-    fn open(&mut self, w: &[u8]) -> Option<(Vec<u8>, std::ops::Range<usize>)> {
+    fn open<'a>(&mut self, w: &'a mut [u8]) -> Option<&'a [u8]> {
         if w.len() < 29 || w[..4] != self.id || w[4] != 0 {
             return None;
         }
         let mut n = [0; 12];
         n[4..].copy_from_slice(&w[4..12]);
-        let mut p = self
-            .recv_key
-            .decrypt(
-                (&n).into(),
-                Payload {
-                    aad: &w[..12],
-                    msg: &w[12..],
-                },
-            )
+        let ctr = u64::from_be_bytes(w[4..12].try_into().ok()?);
+        let len = w.len();
+        let (header, rest) = w.split_at_mut(12);
+        let tag_start = rest.len().checked_sub(16)?;
+        let (payload, tag) = rest.split_at_mut(tag_start);
+        let tag = aes_gcm::Tag::from_slice(tag);
+        self.recv_key
+            .decrypt_in_place_detached((&n).into(), header, payload, tag)
             .ok()?;
-        if !self.arrivals.record(
-            u64::from_be_bytes(w[4..12].try_into().ok()?),
-            w.len(),
-            self.start.elapsed().as_micros() as u64,
-        ) {
+        if !self
+            .arrivals
+            .record(ctr, len, self.start.elapsed().as_micros() as u64)
+        {
             return None;
         }
-        if p[0] & 128 != 0 {
-            let len =
+        let mut p: &[u8] = payload;
+        if p.first()? & 128 != 0 {
+            let tail =
                 u16::from_be_bytes(p.get(p.len().checked_sub(2)?..)?.try_into().ok()?) as usize;
-            p.truncate(p.len().checked_sub(len + 2)?)
+            p = &p[..p.len().checked_sub(tail + 2)?];
         }
         let frame = match p.first()? & 63 {
             15 if p.get(3..7)? == self.id => {
@@ -511,7 +512,7 @@ impl Session {
             19 if u32::from(*p.get(1)?) == u32::from_be_bytes(self.id) => 2..p.len(),
             _ => return None,
         };
-        Some((p, frame))
+        Some(&p[frame])
     }
     async fn datagram_loop(
         &mut self,
@@ -529,8 +530,7 @@ impl Session {
             tokio::select! {
                 result = self.socket.recv(&mut buf) => {
                     let size = result?;
-                    let Some((raw, frame)) = self.open(&buf[..size]) else { continue; };
-                    let mut p = &raw[frame];
+                    let Some(mut p) = self.open(&mut buf[..size]) else { continue; };
                     // Reports go ahead of the packet's own content.
                     if p.first() == Some(&0) {
                         p = &p[1..];
@@ -797,16 +797,13 @@ mod tests {
             (&[19, 7, 5], Some(&[5])),
         ];
         for (counter, &(payload, expected)) in cases.iter().enumerate() {
-            let wire = incoming(&session, counter as u64, payload);
+            let mut wire = incoming(&session, counter as u64, payload);
             let mut tampered = wire.clone();
             *tampered.last_mut().unwrap() ^= 1;
-            assert!(session.open(&tampered).is_none());
-            let opened = session.open(&wire);
-            assert_eq!(
-                opened.as_ref().map(|(raw, frame)| &raw[frame.clone()]),
-                expected
-            );
-            assert!(session.open(&wire).is_none());
+            assert!(session.open(&mut tampered).is_none());
+            let mut replay = wire.clone();
+            assert_eq!(session.open(&mut wire), expected);
+            assert!(session.open(&mut replay).is_none());
         }
     }
 
