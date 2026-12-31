@@ -636,6 +636,7 @@ pub fn managed(entries: &[String], names: &[String]) -> Result<Vec<Arc<Node>>> {
     let mut nodes = Vec::with_capacity(names.len());
     for (entry, name) in entries.iter().zip(names) {
         if name.is_empty()
+            || name == "direct"
             || name.len() > 256
             || name.chars().any(char::is_control)
             || !seen.insert(name.as_str())
@@ -799,7 +800,9 @@ fn parse_specs(
         return Err("invalid node count");
     }
     let mut nodes = Vec::with_capacity(count);
-    let mut names = HashSet::with_capacity(count);
+    let mut names = HashSet::with_capacity(count + 1);
+    // The default direct exit is reserved even when a source uses that label.
+    names.insert("direct".to_owned());
     let mut last_err = None;
     for (i, spec) in specs.enumerate() {
         match spec.and_then(|v| parse_one(v, i, &mut names)) {

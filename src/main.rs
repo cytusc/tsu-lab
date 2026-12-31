@@ -120,8 +120,18 @@ impl State {
     fn has_node(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
+    fn is_direct(&self) -> bool {
+        self.active == "direct"
+    }
+    fn active_valid(&self) -> bool {
+        self.is_direct() || self.has_node(&self.active)
+    }
     fn current(&self) -> Option<Arc<Node>> {
-        self.node(&self.active)
+        if self.is_direct() {
+            None
+        } else {
+            self.node(&self.active)
+        }
     }
 }
 impl Kernel {
@@ -158,7 +168,11 @@ impl Kernel {
     }
     async fn route(&self, host: &str, _port: u16) -> RouteDecision {
         let Some(policy) = self.policy.as_ref() else {
-            return match self.state.read().await.current() {
+            let state = self.state.read().await;
+            if state.is_direct() {
+                return RouteDecision::Direct;
+            }
+            return match state.current() {
                 Some(node) => RouteDecision::Node {
                     node,
                     host: host.to_owned(),
@@ -170,14 +184,22 @@ impl Kernel {
         match policy.decide_way(host, true).await {
             policy::Way::Direct => RouteDecision::Direct,
             policy::Way::Block => RouteDecision::Block,
-            policy::Way::Proxy => match self.state.read().await.current() {
-                Some(node) => RouteDecision::Node {
-                    host: resolve_tunnel(policy, &node, host).await,
-                    node,
-                    lane: None,
-                },
-                None => RouteDecision::Block,
-            },
+            policy::Way::Proxy => {
+                let state = self.state.read().await;
+                if state.is_direct() {
+                    return RouteDecision::Direct;
+                }
+                let node = state.current();
+                drop(state);
+                match node {
+                    Some(node) => RouteDecision::Node {
+                        host: resolve_tunnel(policy, &node, host).await,
+                        node,
+                        lane: None,
+                    },
+                    None => RouteDecision::Block,
+                }
+            }
             policy::Way::Lane(lane) => {
                 let node = match self.lane_exit(&lane) {
                     Some(exit) => self.state.read().await.node(&exit),
@@ -411,7 +433,7 @@ async fn launch() -> Result<()> {
         active.to_owned()
     };
     let mut state = State::new(nodes, active, subscription);
-    if state.current().is_none() {
+    if !state.active_valid() {
         return Err("unknown active node");
     }
     let config_dir = path

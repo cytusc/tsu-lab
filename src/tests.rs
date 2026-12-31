@@ -96,6 +96,46 @@ async fn direct_loopback_without_managed_interface() {
     assert!(crate::direct::udp(&app, "127.0.0.1", 53).await.is_err());
 }
 
+#[tokio::test]
+async fn active_direct_routes_default_but_preserves_block_and_lane_rules() {
+    let nodes = parse(&["socks5://127.0.0.1:1080#fixture".to_owned()]).unwrap();
+    let mut app = direct_kernel();
+    app.state = tokio::sync::RwLock::new(crate::State::new(
+        nodes.clone(),
+        "direct".into(),
+        String::new(),
+    ));
+    assert!(app.state.read().await.active_valid());
+    assert!(app.state.read().await.current().is_none());
+    app.policy = None;
+    assert!(matches!(
+        app.route("192.0.2.1", 80).await,
+        crate::RouteDecision::Direct
+    ));
+    let doc = "[names]\nenabled=false\n[route]\ndomestic='none'\nrules=['suffix,blocked.test,block','suffix,lane.test,work']\n[lanes]\nwork='fixture'".parse().unwrap();
+    app.policy = Some(std::sync::Arc::new(
+        crate::policy::Policy::load(&doc, &nodes, std::path::Path::new(".")).unwrap(),
+    ));
+    assert!(matches!(
+        app.route("192.0.2.1", 80).await,
+        crate::RouteDecision::Direct
+    ));
+    assert!(matches!(
+        app.route("blocked.test", 80).await,
+        crate::RouteDecision::Block
+    ));
+    assert!(matches!(
+        app.route("lane.test", 80).await,
+        crate::RouteDecision::Node { lane: Some(_), .. }
+    ));
+    app.state.write().await.active = "missing".into();
+    assert!(!app.state.read().await.active_valid());
+    assert!(matches!(
+        app.route("192.0.2.1", 80).await,
+        crate::RouteDecision::Block
+    ));
+}
+
 #[test]
 fn state_index_tracks_replaced_and_taken_nodes() {
     let first = parse(&["socks5://127.0.0.1:1080#one".to_owned()]).unwrap();
@@ -127,6 +167,32 @@ async fn managed_aliases_are_checked_and_preserved() {
     let loaded = crate::nodes::managed(&entries, &aliases).unwrap();
     assert_eq!(loaded[1].name, aliases[1]);
     assert!(crate::nodes::managed(&entries, &["A".into(), "A".into()]).is_err());
+    assert!(crate::nodes::managed(&entries, &["direct".into(), "A".into()]).is_err());
+}
+
+#[tokio::test]
+async fn direct_node_label_is_disambiguated_without_changing_identity() {
+    let uri = "socks5://127.0.0.1:1080#direct";
+    let yaml = "proxies: [{name: direct, type: socks5, server: 127.0.0.1, port: 1080}]";
+    let renamed = parse(&[uri.replace("#direct", "#fixture")]).unwrap();
+    for loaded in [
+        parse(&[uri.to_owned()]).unwrap(),
+        parse_subscription(uri, false).unwrap(),
+        parse_subscription(yaml, false).unwrap(),
+    ] {
+        assert_eq!(loaded[0].name, "direct [socks5-1]");
+        assert_eq!(loaded[0].source_name, "direct");
+        assert_eq!(loaded[0].connection_id, renamed[0].connection_id);
+        let mut state = crate::State::new(loaded, "direct".into(), String::new());
+        assert!(state.is_direct());
+        assert!(state.current().is_none());
+        state.active = "direct [socks5-1]".into();
+        assert!(!state.is_direct());
+        assert!(state.current().is_some());
+    }
+    let managed = crate::nodes::managed(&[uri.into()], &["direct [socks5-1]".into()]).unwrap();
+    assert_eq!(managed[0].source_name, "direct");
+    assert_eq!(managed[0].name, "direct [socks5-1]");
 }
 
 #[tokio::test]

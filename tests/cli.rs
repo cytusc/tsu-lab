@@ -121,6 +121,32 @@ fn refuse_remote_plain_http_without_echoing_url() {
 }
 
 #[test]
+fn active_direct_passes_offline_startup_validation() {
+    let path = std::env::temp_dir().join(format!("tsulab-{}-direct.toml", std::process::id()));
+    let raw = "mode='proxy'\nactive='direct'\nnodes=['socks5://127.0.0.1:1080#fixture']\n[names]\nenabled=false\n[route]\ndomestic='none'\n";
+    for (active, valid) in [("direct", true), ("missing", false)] {
+        std::fs::write(
+            &path,
+            raw.replace("active='direct'", &format!("active='{active}'")),
+        )
+        .unwrap();
+        let checked = kernel()
+            .arg("--config")
+            .arg(&path)
+            .arg("--check")
+            .output()
+            .unwrap();
+        assert_eq!(
+            checked.status.success(),
+            valid,
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn help_version_and_offline_check() {
     let help = kernel().arg("--help").output().unwrap();
     assert!(help.status.success());

@@ -55,13 +55,13 @@ curl.exe http://127.0.0.1:19361/subscription
 curl.exe -X POST http://127.0.0.1:19361/subscription
 ```
 
-更换节点使用 `/status` 列出的名称，特殊字符需要按查询参数编码。切换只影响后续连接并保存在内存。每次启动使用 TOML 中的 `active`，省略时使用首节点。未知的 `active` 会使启动失败。
+更换节点使用 `/status` 列出的名称，特殊字符需要按查询参数编码。保留出口名 `direct` 表示直连，可在 TOML 中设置 `active = "direct"`，也可使用 `POST /switch?exit=direct` 切换。它不占用节点列表位置，默认出口直接连接目标，显式阻断和分流组规则仍然生效。切换只影响后续连接并保存在内存。每次启动使用 TOML 中的 `active`，省略时使用首节点。其他未知的 `active` 会使启动失败。
 
-订阅 POST 的空正文刷新已配置 URL，也可提交新的 URL 作为纯文本正文。刷新仅在内存生效，失败时保留原节点集，并发刷新返回 `409`。刷新时优先保留同源名称、协议和端点匹配的节点，其次匹配新旧列表中唯一的同源名称，再回落到首节点。
+订阅 POST 的空正文刷新已配置 URL，也可提交新的 URL 作为纯文本正文。刷新仅在内存生效，失败时保留原节点集和出口，并发刷新返回 `409`。刷新成功时仅保留连接身份唯一匹配的节点；身份包含协议、地址、凭据与传输参数，不包含显示名称。旧身份消失或出现多个匹配时回退 `direct`，同名换地址或凭据也回退直连，不自动选择其他代理。已经选择 `direct` 时后续刷新继续直连。
 
 `GET /subscription` 保留 `url`、`nodes`、`updated`，并提供 `configured`、`effective_nodes`、`refreshing`、`last_result`、`active_valid`。`updated` 是本进程最近一次成功 POST 刷新的 Unix 秒字符串，首次刷新成功前为空。`last_result` 为 `null`、`success` 或 `failed`。并发或 adapter 模式的 `409` 不覆盖上次结果。接口仅报告是否配置订阅。
 
-- `/healthz` 报告控制服务存活。`/status` 提供版本、节点、流量及活动和累计连接数。`/connections` 包含仍在转发的连接，换节点前的连接可以继续结束。`/config/fields` 报告生效的运行模式和配置字段。
+- `/healthz` 报告控制服务存活。`/status` 提供版本、节点、流量及活动和累计连接数，并通过 `active_valid` 报告默认出口是否有效。直连时 `active` 和 `protocol` 为 `direct`、`active_valid` 和 `udp_targets` 为 `true`、`udp_negotiated` 为 `null`。`/connections` 包含仍在转发的连接，换节点前的连接可以继续结束。`/config/fields` 报告生效的运行模式和配置字段。
 - `GET /probe?index=0` 和 `/nodes` 默认使用 URLTest。通过被测节点请求 `https://www.gstatic.com/generate_204`，验证 TLS 证书并读到完整的 HTTP 204 响应头才算成功，不跟随重定向。总超时为 3 秒。`/probe` 返回小数毫秒 `rtt_ms` 和微秒 `rtt_us`。测试目标不可达时，该结果不能代表所有网站的可用性。
 - `GET /probe?index=0&payload=tcp` 只测 TCP 建连，受管 TUN 下绑定物理出口；`&payload=icmp` 发送 ICMP Echo 测真实往返延迟，不经过 TCP 代理终止。`&protocol=true` 单独测试到 `example.com:443` 的协议拨号。显式 `payload` 优先。
 - `GET /probe?index=0&payload=dns` 通过该节点向 `8.8.8.8:53` 发送一次 TCP DNS 查询，要求收到与 `example.com` 匹配的 A 记录。该模式优先于 `protocol=true`，不读取 DNS 缓存。出口限制 TCP 53 时也会失败。

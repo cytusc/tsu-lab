@@ -403,6 +403,52 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn active_direct_forwards_http_connect_without_proxy_node() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = target.local_addr().unwrap();
+            let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut app = crate::tests::direct_kernel();
+            app.policy = None;
+            app.state =
+                tokio::sync::RwLock::new(crate::State::new(vec![], "direct".into(), String::new()));
+            let app = Arc::new(app);
+            let mut client = TcpStream::connect(inbound.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (socket, _) = inbound.accept().await.unwrap();
+            let worker = tokio::spawn(serve(socket, app.clone()));
+            client
+                .write_all(format!("CONNECT {address} HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (mut peer, _) = target.accept().await.unwrap();
+            let mut response = [0; 39];
+            let expected = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+            client
+                .read_exact(&mut response[..expected.len()])
+                .await
+                .unwrap();
+            assert_eq!(&response[..expected.len()], expected);
+            client.write_all(b"outbound").await.unwrap();
+            let mut payload = [0; 8];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"outbound");
+            peer.write_all(b"response").await.unwrap();
+            client.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"response");
+            client.shutdown().await.unwrap();
+            peer.shutdown().await.unwrap();
+            worker.await.unwrap().unwrap();
+            assert_eq!(app.up.load(Ordering::Relaxed), 8);
+            assert_eq!(app.down.load(Ordering::Relaxed), 8);
+            assert!(app.connections.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn managed_udp_handshake() {
         let mut input = &b"\x05\x01\x00\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00"[..];
         let mut reply = Vec::new();

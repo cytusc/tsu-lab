@@ -59,6 +59,7 @@ struct StatusStats {
 struct StatusResponse<'a> {
     version: &'static str,
     active: &'a str,
+    active_valid: bool,
     exits: Vec<&'a str>,
     servers: Vec<StatusServer<'a>>,
     paths: [(); 0],
@@ -126,7 +127,7 @@ async fn status(Shared(a): Shared<App>) -> Response {
             StatusServer {
                 name: &n.name,
                 connections: node_connections.get(&Arc::as_ptr(n)).copied().unwrap_or(0),
-                in_use: n.name == s.active || !node_lanes.is_empty(),
+                in_use: (!s.is_direct() && n.name == s.active) || !node_lanes.is_empty(),
                 lanes: node_lanes,
                 rtt_ms: rtt.get(&n.name).copied(),
             }
@@ -136,6 +137,7 @@ async fn status(Shared(a): Shared<App>) -> Response {
     let response = StatusResponse {
         version: concat!("tsu-lab-", env!("CARGO_PKG_VERSION")),
         active: &s.active,
+        active_valid: s.active_valid(),
         exits: s.nodes.iter().map(|n| n.name.as_str()).collect(),
         servers,
         paths: [],
@@ -148,10 +150,14 @@ async fn status(Shared(a): Shared<App>) -> Response {
             total_connections: a.total_connections.load(Relaxed),
             rtt_ms: rtt.get(s.active.as_str()).copied(),
         },
-        udp_targets: current.as_ref().is_some_and(|n| n.udp_capable()),
+        udp_targets: s.is_direct() || current.as_ref().is_some_and(|n| n.udp_capable()),
         udp_negotiated: current.as_ref().and_then(|n| n.negotiated_udp()),
         tun: a.tun,
-        protocol: current.as_ref().map(|n| n.kind.as_str()),
+        protocol: if s.is_direct() {
+            Some("direct")
+        } else {
+            current.as_ref().map(|n| n.kind.as_str())
+        },
     };
     let body = serde_json::to_vec(&response).expect("status serialization");
     Response::builder()
@@ -224,6 +230,7 @@ async fn preview(
     let (target, exit) = match &way {
         policy::Way::Direct => ("direct", None),
         policy::Way::Block => ("block", None),
+        policy::Way::Proxy if s.is_direct() => ("direct", None),
         policy::Way::Proxy => ("proxy", s.current().map(|node| node.name.clone())),
         policy::Way::Lane(lane) => (lane.as_str(), a.lane_exit(lane)),
     };
@@ -623,16 +630,20 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
         return Code::OK;
     }
     let mut s = a.state.write().await;
-    let node = match s.node(name.as_str()) {
-        Some(node) => node,
-        None => return Code::NOT_FOUND,
-    };
+    let node = s.node(name.as_str());
+    if name != "direct" && node.is_none() {
+        return Code::NOT_FOUND;
+    }
     let old = std::mem::replace(&mut s.active, name.clone());
     drop(s);
     if old != *name {
         a.log(format!("默认出口切换：{old} → {name}"));
     }
-    tokio::spawn(async move { node.warm_protocol().await });
+    if name != "direct"
+        && let Some(node) = node
+    {
+        tokio::spawn(async move { node.warm_protocol().await });
+    }
     Code::OK
 }
 async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
@@ -646,7 +657,7 @@ async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
         "effective_nodes": s.nodes.len(),
         "refreshing": a.refreshing.try_lock().is_err(),
         "last_result": s.refresh_result,
-        "active_valid": s.current().is_some(),
+        "active_valid": s.active_valid(),
     }))
 }
 fn refreshed_active(state: &State, nodes: &[Arc<Node>]) -> String {
@@ -659,32 +670,10 @@ fn refreshed_active(state: &State, nodes: &[Arc<Node>]) -> String {
         {
             return node.name.clone();
         }
-        let same_source = |n: &&Arc<Node>| n.source_name == current.source_name;
-        if let Some(node) = nodes
-            .iter()
-            .filter(same_source)
-            .find(|n| {
-                n.kind == current.kind && n.server == current.server && n.name == current.name
-            })
-            .or_else(|| {
-                nodes
-                    .iter()
-                    .filter(same_source)
-                    .find(|n| n.kind == current.kind && n.server == current.server)
-            })
-        {
-            return node.name.clone();
-        }
-        if !current.source_name.is_empty() && state.nodes.iter().filter(same_source).count() == 1 {
-            let mut candidates = nodes.iter().filter(same_source);
-            if let Some(node) = candidates.next()
-                && candidates.next().is_none()
-            {
-                return node.name.clone();
-            }
-        }
+        // Names, endpoints and protocol alone do not identify credentials or
+        // transport settings. Only retain an unambiguous full connection ID.
     }
-    nodes[0].name.clone()
+    "direct".to_owned()
 }
 
 async fn reload(Shared(a): Shared<App>, body: String) -> std::result::Result<String, Code> {
@@ -1222,6 +1211,102 @@ mod tests {
         assert_eq!(protocol["ok"], false);
         assert_eq!(protocol["error"], "proxy authentication failed");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switch_direct_reports_valid_and_refresh_keeps_direct() {
+        let mut kernel = crate::tests::direct_kernel();
+        kernel.policy = None;
+        kernel.state = RwLock::new(State::new(
+            nodes::parse(&["socks5://127.0.0.1:1080#fixture".into()]).unwrap(),
+            "fixture".into(),
+            String::new(),
+        ));
+        let app = Arc::new(kernel);
+        let result = switch(
+            Shared(app.clone()),
+            Query(HashMap::from([("exit".into(), "direct".into())])),
+        )
+        .await;
+        assert_eq!(result, Code::OK);
+        let value = response_json(status(Shared(app.clone())).await).await;
+        assert_eq!(value["active"], "direct");
+        assert_eq!(value["active_valid"], true);
+        assert_eq!(value["protocol"], "direct");
+        assert_eq!(value["udp_targets"], true);
+        assert_eq!(value["servers"][0]["in_use"], false);
+        let Json(value) = subscription(Shared(app.clone())).await;
+        assert_eq!(value["active_valid"], true);
+        let preview = response_json(
+            preview(
+                Shared(app.clone()),
+                Query(HashMap::from([("addr".into(), "192.0.2.1".into())])),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(preview["target"], "direct");
+        assert_eq!(
+            switch(
+                Shared(app.clone()),
+                Query(HashMap::from([("exit".into(), "missing".into()),]))
+            )
+            .await,
+            Code::NOT_FOUND
+        );
+        assert_eq!(app.state.read().await.active, "direct");
+        for active in ["fixture", "direct"] {
+            app.state.write().await.active = active.into();
+            for replacement in [
+                "socks5://127.0.0.1:1081#fixture",
+                "socks5://user:changed@127.0.0.1:1080#fixture",
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    stream.read(&mut request).await.unwrap();
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", replacement.len(), replacement).as_bytes()).await.unwrap();
+                });
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    reload(Shared(app.clone()), url).await.unwrap();
+                    server.await.unwrap();
+                })
+                .await
+                .unwrap();
+                let state = app.state.read().await;
+                assert_eq!(state.active, "direct");
+                assert!(state.active_valid());
+                assert_eq!(state.refresh_result, Some("success"));
+                assert!(!state.updated.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_only_retains_unambiguous_full_connection_identity() {
+        let original = nodes::parse(&["socks5://user:old@127.0.0.1:1080#fixture".into()]).unwrap();
+        let state = State::new(original, "fixture".into(), String::new());
+        for replacement in [
+            "socks5://user:old@127.0.0.1:1081#fixture",
+            "socks5://user:new@127.0.0.1:1080#fixture",
+            "socks5://127.0.0.1:1080#fixture",
+        ] {
+            let nodes = nodes::parse(&[replacement.into()]).unwrap();
+            assert_eq!(refreshed_active(&state, &nodes), "direct");
+        }
+        let renamed = nodes::parse(&["socks5://user:old@127.0.0.1:1080#renamed".into()]).unwrap();
+        assert_eq!(refreshed_active(&state, &renamed), "renamed");
+        let ambiguous = nodes::parse(&[
+            "socks5://user:old@127.0.0.1:1080#one".into(),
+            "socks5://user:old@127.0.0.1:1080#two".into(),
+        ])
+        .unwrap();
+        assert_eq!(refreshed_active(&state, &ambiguous), "direct");
+        assert_eq!(refreshed_active(&state, &[]), "direct");
     }
 
     #[tokio::test]
