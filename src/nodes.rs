@@ -2,7 +2,11 @@ use base64::{Engine as _, engine::general_purpose as b64};
 use meow_common::{adapter::Proxy, metadata::Metadata};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use url::Url;
 
@@ -28,7 +32,16 @@ type Result<T> = std::result::Result<T, &'static str>;
 // Match the node limit used by TSUI when importing subscriptions.
 const MAX_NODES: usize = 4096;
 const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(2);
-const DNS_RESOLVE_CONCURRENCY: usize = 32;
+const DNS_RESOLVE_CONCURRENCY: usize = 128;
+
+async fn lookup_ipv4(host: String) -> Result<std::net::IpAddr> {
+    tokio::net::lookup_host((host.as_str(), 0))
+        .await
+        .map_err(|_| "node DNS failed")?
+        .find(|address| address.is_ipv4())
+        .map(|address| address.ip())
+        .ok_or("node has no IPv4 address")
+}
 
 /// Resolves domain endpoints concurrently and pins them before managed TUN
 /// starts. Optional nodes that fail DNS are dropped; required nodes fail the
@@ -37,38 +50,44 @@ pub async fn pin_nodes(
     nodes: Vec<Arc<Node>>,
     required: impl Fn(&Node) -> bool,
 ) -> Result<Vec<Arc<Node>>> {
+    pin_nodes_with(nodes, required, lookup_ipv4).await
+}
+
+pub(crate) async fn pin_nodes_with<F, R, Fut>(
+    nodes: Vec<Arc<Node>>,
+    required: F,
+    resolve: R,
+) -> Result<Vec<Arc<Node>>>
+where
+    F: Fn(&Node) -> bool,
+    R: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<std::net::IpAddr>> + Send + 'static,
+{
     let mut hosts: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for node in &nodes {
         if let Some(host) = node
             .endpoint_spec
             .as_ref()
             .and_then(|value| value["server"].as_str())
-            && !hosts.iter().any(|seen| seen == host)
+            && seen.insert(host)
         {
             hosts.push(host.to_owned());
         }
     }
     let semaphore = Arc::new(tokio::sync::Semaphore::new(DNS_RESOLVE_CONCURRENCY));
+    let resolve = Arc::new(resolve);
     let mut tasks = tokio::task::JoinSet::new();
     for host in hosts {
         let semaphore = semaphore.clone();
+        let resolve = resolve.clone();
         tasks.spawn(async move {
             let Ok(_permit) = semaphore.acquire_owned().await else {
                 return (host, Err("node DNS failed"));
             };
-            let lookup = tokio::time::timeout(DNS_RESOLVE_TIMEOUT, async {
-                tokio::net::lookup_host((host.as_str(), 0))
-                    .await
-                    .map_err(|_| "node DNS failed")?
-                    .find(|address| address.is_ipv4())
-                    .map(|address| address.ip())
-                    .ok_or("node has no IPv4 address")
-            })
-            .await;
-            let result = match lookup {
-                Ok(result) => result,
-                Err(_) => Err("node DNS timeout"),
-            };
+            let result = tokio::time::timeout(DNS_RESOLVE_TIMEOUT, resolve(host.clone()))
+                .await
+                .unwrap_or(Err("node DNS timeout"));
             (host, result)
         });
     }

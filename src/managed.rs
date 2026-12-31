@@ -162,6 +162,53 @@ fn install_routes(plan: &Plan, index: u32) -> Result<()> {
     Ok(())
 }
 
+fn normalized_name(name: &str) -> Result<&str> {
+    let name = if name.is_empty() { "TsuLab" } else { name };
+    if name.encode_utf16().count() > 128 || name.chars().any(char::is_control) {
+        return Err("invalid TUN name");
+    }
+    Ok(name)
+}
+
+fn command_for(
+    name: &str,
+    tun_ip: Ipv4Addr,
+    tun_prefix: u8,
+    gateway: Ipv4Addr,
+    tun_subnet: &str,
+    ipv6: &str,
+    stage: &str,
+) -> tokio::process::Command {
+    let mut cmd =
+        tokio::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        include_str!("managed.ps1"),
+    ])
+    .env("TSULAB_DEVICE", name)
+    .env("TSULAB_STAGE", stage)
+    .env("TSULAB_TUN_IP", tun_ip.to_string())
+    .env("TSULAB_TUN_PREFIX", tun_prefix.to_string())
+    .env("TSULAB_GATEWAY", gateway.to_string())
+    .env("TSULAB_TUN_SUBNET", tun_subnet)
+    .env("TSULAB_IPV6", ipv6)
+    .kill_on_drop(true)
+    .stderr(std::process::Stdio::null());
+    cmd
+}
+
+async fn apply_command(mut command: tokio::process::Command) -> Result<()> {
+    let status = tokio::time::timeout(std::time::Duration::from_secs(8), command.status())
+        .await
+        .map_err(|_| "Windows network preflight timed out")?
+        .map_err(|_| "PowerShell unavailable")?;
+    status_result(status)
+}
+
 pub struct Plan {
     pub name: String,
     prefixes: Vec<String>,
@@ -191,6 +238,27 @@ impl Plan {
         Self::build(name, state, doc, policy, true)
     }
 
+    /// Runs the create-stage environment checks without waiting for node DNS
+    /// pinning or route prefix construction, so startup can overlap them.
+    pub async fn check_environment(name: &str, doc: &toml_edit::DocumentMut) -> Result<()> {
+        let name = normalized_name(name)?;
+        let tun = match doc.get("tun-addr").and_then(toml_edit::Item::as_str) {
+            Some(value) if !value.trim().is_empty() => crate::policy::TunAddr::parse(value)?,
+            _ => crate::policy::TunAddr::default_managed(),
+        };
+        let subnet = tun.subnet();
+        apply_command(command_for(
+            name,
+            tun.ip,
+            tun.prefix,
+            tun.gateway,
+            &subnet,
+            "direct",
+            "create",
+        ))
+        .await
+    }
+
     fn build(
         name: &str,
         state: &State,
@@ -199,10 +267,7 @@ impl Plan {
         preflight: bool,
     ) -> Result<Self> {
         verify_wintun()?;
-        let name = if name.is_empty() { "TsuLab" } else { name };
-        if name.encode_utf16().count() > 128 || name.chars().any(char::is_control) {
-            return Err("invalid TUN name");
-        }
+        let name = normalized_name(name)?;
         let tun = policy
             .tun_addr
             .unwrap_or_else(crate::policy::TunAddr::default_managed);
@@ -280,38 +345,19 @@ impl Plan {
     }
 
     fn command(&self, stage: &str) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-        );
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("managed.ps1"),
-        ])
-        .env("TSULAB_DEVICE", &self.name)
-        .env("TSULAB_STAGE", stage)
-        .env("TSULAB_TUN_IP", self.tun_ip.to_string())
-        .env("TSULAB_TUN_PREFIX", self.tun_prefix.to_string())
-        .env("TSULAB_GATEWAY", self.gateway.to_string())
-        .env("TSULAB_TUN_SUBNET", &self.tun_subnet)
-        .env("TSULAB_IPV6", self.ipv6)
-        .kill_on_drop(true)
-        .stderr(std::process::Stdio::null());
-        cmd
+        command_for(
+            &self.name,
+            self.tun_ip,
+            self.tun_prefix,
+            self.gateway,
+            &self.tun_subnet,
+            self.ipv6,
+            stage,
+        )
     }
 
     pub async fn apply(&self, stage: &str) -> Result<()> {
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            self.command(stage).status(),
-        )
-        .await
-        .map_err(|_| "Windows network preflight timed out")?
-        .map_err(|_| "PowerShell unavailable")?;
-        status_result(status)
+        apply_command(self.command(stage)).await
     }
 
     pub async fn start(&self) -> Result<Network> {

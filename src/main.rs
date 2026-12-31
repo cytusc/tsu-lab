@@ -396,15 +396,8 @@ async fn launch() -> Result<()> {
             .filter(|p| p.join("fetched").is_dir())
             .unwrap_or(config_dir)
     };
-    let policy = Arc::new(policy::Policy::load(&doc, &state.nodes, &list_dir)?);
-    if tun && !check && !preflight {
-        let active = state.active.clone();
-        let lanes: Vec<String> = policy.lanes().values().cloned().collect();
-        state.nodes = nodes::pin_nodes(std::mem::take(&mut state.nodes), |node| {
-            !managed || node.name == active || lanes.iter().any(|name| name == &node.name)
-        })
-        .await?;
-    }
+    let needs_pin = tun && !check && !preflight;
+    let needs_environment = managed && !check && !preflight;
     if managed && !check && !preflight {
         // TSUI sends the byte only after assigning the child to its Job.
         use std::io::Read;
@@ -413,16 +406,68 @@ async fn launch() -> Result<()> {
             return Err("managed TUN requires host supervision");
         }
     }
+    let (policy_result, pin_result, environment_result) = if needs_pin {
+        let active = state.active.clone();
+        let lanes: Vec<String> = doc
+            .get("lanes")
+            .and_then(|item| item.as_table_like())
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|(_, value)| value.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let policy_doc = doc.clone();
+        let policy_dir = list_dir.clone();
+        let load_policy = async move {
+            tokio::task::spawn_blocking(move || policy::Policy::load(&policy_doc, &[], &policy_dir))
+                .await
+                .map_err(|_| "policy load failed")?
+        };
+        let pin = nodes::pin_nodes(std::mem::take(&mut state.nodes), |node| {
+            !managed || node.name == active || lanes.iter().any(|name| name == &node.name)
+        });
+        let environment = async {
+            if needs_environment {
+                Some(managed::Plan::check_environment(&tun_name, &doc).await)
+            } else {
+                None
+            }
+        };
+        let (policy_result, pin_result, environment_result) =
+            tokio::join!(load_policy, pin, environment);
+        (policy_result, Some(pin_result), environment_result)
+    } else {
+        (
+            policy::Policy::load(&doc, &state.nodes, &list_dir),
+            None,
+            None,
+        )
+    };
+    let policy = Arc::new(policy_result?);
+    if let Some(pinned) = pin_result {
+        state.nodes = pinned?;
+    }
+    if !check
+        && !preflight
+        && let Some(node) = state.current()
+    {
+        tokio::spawn(async move { node.warm_protocol().await });
+    }
     let plan = if managed && !check {
         let plan = if preflight {
             managed::Plan::preflight(tun_name, &state, &doc, &policy)?
         } else {
             managed::Plan::new(tun_name, &state, &doc, &policy)?
         };
-        plan.apply(if preflight { "check" } else { "create" })
-            .await?;
         if preflight {
+            plan.apply("check").await?;
             return Ok(());
+        }
+        match environment_result {
+            Some(result) => result?,
+            None => plan.apply("create").await?,
         }
         Some(plan)
     } else {

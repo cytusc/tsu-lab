@@ -30,7 +30,9 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
     let connections = a.connections.lock().unwrap();
     let lane_map = a.effective_lanes();
     let mut lane_connections: HashMap<String, usize> = HashMap::new();
-    for (_, entry) in connections.values() {
+    let mut node_connections: HashMap<*const Node, usize> = HashMap::new();
+    for (node, entry) in connections.values() {
+        *node_connections.entry(Arc::as_ptr(node)).or_default() += 1;
         if let Some(lane) = entry.get("lane").and_then(Value::as_str) {
             *lane_connections.entry(lane.to_owned()).or_default() += 1;
         }
@@ -54,10 +56,7 @@ async fn status(Shared(a): Shared<App>) -> Json<Value> {
         .nodes
         .iter()
         .map(|n| {
-            let count = connections
-                .values()
-                .filter(|(node, _)| Arc::ptr_eq(node, n))
-                .count();
+            let count = node_connections.get(&Arc::as_ptr(n)).copied().unwrap_or(0);
             let node_lanes = lane_map
                 .iter()
                 .filter(|(_, exit)| *exit == &n.name)
@@ -158,6 +157,10 @@ fn probe_address(
 }
 
 const TEST_HOST: &str = "www.gstatic.com";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const NODES_CONCURRENCY: usize = 512;
+// TSUI gives up on /nodes after 10 seconds.
+const NODES_BUDGET: Duration = Duration::from_secs(8);
 
 async fn url_test(n: &Node) -> Result<()> {
     use meow_transport::tls::{TlsConfig, TlsLayer};
@@ -217,6 +220,10 @@ async fn check_204(stream: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
 }
 
 async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
+    measure_with_timeout(app, n, mode, PROBE_TIMEOUT).await
+}
+
+async fn measure_with_timeout(app: &Kernel, n: &Node, mode: Probe, limit: Duration) -> Value {
     let start = std::time::Instant::now();
     let url = matches!(mode, Probe::Default);
     let use_protocol = matches!(mode, Probe::Protocol);
@@ -225,23 +232,53 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
     let icmp = matches!(mode, Probe::Icmp);
     let mut address_kind = None;
     let mut interface_index = None;
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        if dns {
-            policy::probe_dns(n).await
-        } else if use_protocol {
-            n.probe_protocol().await
-        } else if icmp {
-            let addr = n
-                .server
-                .parse::<std::net::SocketAddrV4>()
-                .map_err(|_| "ICMP 探测需要已固定 IPv4 端点")?;
-            let ip = *addr.ip();
-            if app.tun {
+    let result = if limit.is_zero() {
+        Err("probe timeout")
+    } else {
+        tokio::time::timeout(limit, async {
+            if dns {
+                policy::probe_dns(n).await
+            } else if use_protocol {
+                n.probe_protocol().await
+            } else if icmp {
+                let addr = n
+                    .server
+                    .parse::<std::net::SocketAddrV4>()
+                    .map_err(|_| "ICMP 探测需要已固定 IPv4 端点")?;
+                let ip = *addr.ip();
+                if app.tun {
+                    let egress = *app.egress.read().unwrap();
+                    let (kind, reason) = probe_address(app, ip, egress);
+                    address_kind = Some(kind);
+                    if let Some(reason) = reason {
+                        return Err(reason);
+                    }
+                    let egress = egress
+                        .filter(|e| {
+                            e.if_index != 0
+                                && (n.managed_index.is_none() || !e.local_ip.is_unspecified())
+                        })
+                        .ok_or("物理网卡未就绪")?;
+                    interface_index = Some(egress.if_index);
+                }
+                direct::icmp_ping(ip).await
+            } else if url && !app.tun {
+                url_test(n).await
+            } else if app.tun {
+                // TUN startup has already resolved the endpoint. Never re-resolve via virtual DNS.
+                let addr = n
+                    .server
+                    .parse::<std::net::SocketAddrV4>()
+                    .map_err(|_| "probe requires a pinned IPv4 endpoint")?;
+                let ip = *addr.ip();
                 let egress = *app.egress.read().unwrap();
                 let (kind, reason) = probe_address(app, ip, egress);
                 address_kind = Some(kind);
                 if let Some(reason) = reason {
                     return Err(reason);
+                }
+                if url {
+                    return url_test(n).await;
                 }
                 let egress = egress
                     .filter(|e| {
@@ -250,45 +287,20 @@ async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
                     })
                     .ok_or("物理网卡未就绪")?;
                 interface_index = Some(egress.if_index);
+                direct::bound_tcp(egress, ip, addr.port())
+                    .await
+                    .map(drop)
+                    .map_err(|error| nodes::io_failure(&error))
+            } else {
+                tokio::net::TcpStream::connect(&n.server)
+                    .await
+                    .map(drop)
+                    .map_err(|error| nodes::io_failure(&error))
             }
-            direct::icmp_ping(ip).await
-        } else if url && !app.tun {
-            url_test(n).await
-        } else if app.tun {
-            // TUN startup has already resolved the endpoint. Never re-resolve via virtual DNS.
-            let addr = n
-                .server
-                .parse::<std::net::SocketAddrV4>()
-                .map_err(|_| "probe requires a pinned IPv4 endpoint")?;
-            let ip = *addr.ip();
-            let egress = *app.egress.read().unwrap();
-            let (kind, reason) = probe_address(app, ip, egress);
-            address_kind = Some(kind);
-            if let Some(reason) = reason {
-                return Err(reason);
-            }
-            if url {
-                return url_test(n).await;
-            }
-            let egress = egress
-                .filter(|e| {
-                    e.if_index != 0 && (n.managed_index.is_none() || !e.local_ip.is_unspecified())
-                })
-                .ok_or("物理网卡未就绪")?;
-            interface_index = Some(egress.if_index);
-            direct::bound_tcp(egress, ip, addr.port())
-                .await
-                .map(drop)
-                .map_err(|error| nodes::io_failure(&error))
-        } else {
-            tokio::net::TcpStream::connect(&n.server)
-                .await
-                .map(drop)
-                .map_err(|error| nodes::io_failure(&error))
-        }
-    })
-    .await
-    .unwrap_or(Err("probe timeout"));
+        })
+        .await
+        .unwrap_or(Err("probe timeout"))
+    };
     let elapsed = start.elapsed();
     let ok = result.is_ok();
     if ok && !dns {
@@ -367,16 +379,31 @@ pub(crate) async fn background_probe(app: &App, node: &Arc<Node>) {
 }
 
 async fn list(Shared(a): Shared<App>) -> Json<Value> {
+    Json(list_nodes(&a, NODES_CONCURRENCY, NODES_BUDGET).await)
+}
+
+async fn list_nodes(a: &App, concurrency: usize, budget: Duration) -> Value {
     let nodes = a.state.read().await.nodes.clone();
+    let deadline = tokio::time::Instant::now() + budget;
     let mut tasks = tokio::task::JoinSet::new();
     let mut out = vec![Value::Null; nodes.len()];
-    let permits = Arc::new(tokio::sync::Semaphore::new(16));
+    let permits = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
     for (i, n) in nodes.into_iter().enumerate() {
         let permits = permits.clone();
         let app = a.clone();
         tasks.spawn(async move {
-            let _permit = permits.acquire().await.unwrap();
-            let mut item = measure(&app, &n, Probe::Default).await;
+            let permit = tokio::time::timeout_at(deadline, permits.acquire())
+                .await
+                .ok()
+                .and_then(std::result::Result::ok);
+            let limit = if permit.is_some() {
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(PROBE_TIMEOUT)
+            } else {
+                Duration::ZERO
+            };
+            let mut item = measure_with_timeout(&app, &n, Probe::Default, limit).await;
             item["server"] = json!(n.server);
             // The legacy node list consumes integer milliseconds.
             if let Some(us) = item["rtt_us"].as_u64() {
@@ -388,10 +415,12 @@ async fn list(Shared(a): Shared<App>) -> Json<Value> {
             (i, item)
         });
     }
-    while let Some(Ok((i, v))) = tasks.join_next().await {
-        out[i] = v
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((i, v)) = joined {
+            out[i] = v;
+        }
     }
-    Json(Value::Array(out))
+    Value::Array(out)
 }
 async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>) -> Code {
     let Some(name) = q.get("exit") else {
@@ -404,11 +433,13 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
         if !policy.lanes().contains_key(lane) {
             return Code::NOT_FOUND;
         }
-        let s = a.state.read().await;
-        if !s.nodes.iter().any(|n| n.name == *name) {
+        let node = {
+            let s = a.state.read().await;
+            s.nodes.iter().find(|n| n.name == *name).cloned()
+        };
+        let Some(node) = node else {
             return Code::NOT_FOUND;
-        }
-        drop(s);
+        };
         let old = a.effective_lanes().get(lane).cloned();
         a.lane_overrides
             .write()
@@ -418,17 +449,20 @@ async fn switch(Shared(a): Shared<App>, Query(q): Query<HashMap<String, String>>
             "分流组 {lane} 出口切换：{} → {name}",
             old.as_deref().unwrap_or("—")
         ));
+        tokio::spawn(async move { node.warm_protocol().await });
         return Code::OK;
     }
     let mut s = a.state.write().await;
-    if !s.nodes.iter().any(|n| n.name == *name) {
-        return Code::NOT_FOUND;
-    }
+    let node = match s.nodes.iter().find(|n| n.name == *name) {
+        Some(node) => node.clone(),
+        None => return Code::NOT_FOUND,
+    };
     let old = std::mem::replace(&mut s.active, name.clone());
     drop(s);
     if old != *name {
         a.log(format!("默认出口切换：{old} → {name}"));
     }
+    tokio::spawn(async move { node.warm_protocol().await });
     Code::OK
 }
 async fn subscription(Shared(a): Shared<App>) -> Json<Value> {
@@ -640,14 +674,31 @@ mod tests {
             logs: Default::default(),
         });
         app.note_rtt("fixture", 42);
-        let node = { app.state.read().await.nodes[0].clone() };
+        let (first, second) = {
+            let state = app.state.read().await;
+            (state.nodes[0].clone(), state.nodes[1].clone())
+        };
         {
             let mut connections = app.connections.lock().unwrap();
             connections.insert(
                 "127.0.0.1:40000".parse().unwrap(),
                 (
-                    node,
+                    first,
                     json!({"proto":"tcp","local":"127.0.0.1:40000","remote":"1.2.3.4:443","exit":"fixture","lane":"work"}),
+                ),
+            );
+            connections.insert(
+                "127.0.0.1:40001".parse().unwrap(),
+                (
+                    second.clone(),
+                    json!({"proto":"tcp","local":"127.0.0.1:40001","remote":"1.2.3.4:443","exit":"second"}),
+                ),
+            );
+            connections.insert(
+                "127.0.0.1:40002".parse().unwrap(),
+                (
+                    second,
+                    json!({"proto":"tcp","local":"127.0.0.1:40002","remote":"1.2.3.4:443","exit":"second"}),
                 ),
             );
         }
@@ -657,9 +708,11 @@ mod tests {
         assert_eq!(before["lanes"][0]["rtt_ms"], 42);
         assert_eq!(before["lanes"][0]["connections"], 1);
         assert_eq!(before["stats"]["rtt_ms"], 42);
+        assert_eq!(before["stats"]["active_connections"], 3);
         assert_eq!(before["servers"][0]["rtt_ms"], 42);
         assert_eq!(before["servers"][0]["connections"], 1);
         assert_eq!(before["servers"][0]["lanes"][0], "work");
+        assert_eq!(before["servers"][1]["connections"], 2);
         let code = switch(
             Shared(app.clone()),
             Query(HashMap::from([
@@ -745,6 +798,63 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert!(result["rtt_ms"].is_null());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_budget_probe_reports_timeout_without_connecting() {
+        let app = crate::tests::direct_kernel();
+        let nodes = nodes::parse(&["socks5://127.0.0.1:1#fixture".to_owned()]).unwrap();
+        let item = measure_with_timeout(&app, &nodes[0], Probe::Default, Duration::ZERO).await;
+        assert_eq!(item["method"], "URLTest");
+        assert_eq!(item["ok"], false);
+        assert_eq!(item["timeout"], true);
+        assert_eq!(item["error"], "probe timeout");
+        assert!(item["rtt_ms"].is_null());
+    }
+
+    #[tokio::test]
+    async fn node_list_respects_total_budget_and_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                held.push(peer);
+            }
+        });
+        let entries = [
+            format!("socks5://{addr}#slow-a"),
+            format!("socks5://{addr}#slow-b"),
+        ];
+        let mut kernel = crate::tests::direct_kernel();
+        kernel.state = RwLock::new(State {
+            active: "slow-a".into(),
+            nodes: nodes::parse(&entries).unwrap(),
+            subscription: String::new(),
+            updated: String::new(),
+            refresh_result: None,
+        });
+        let app = Arc::new(kernel);
+        let started = std::time::Instant::now();
+        let result = list_nodes(&app, 2, Duration::from_millis(150)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let items = result.as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["slow-a", "slow-b"]
+        );
+        for item in items {
+            assert_eq!(item["server"], addr.to_string());
+            assert_eq!(item["ok"], false);
+            assert_eq!(item["timeout"], true);
+            assert_eq!(item["error"], "probe timeout");
+            assert_eq!(item["rtt_ms"], 0);
+            assert!(item["rtt_ms"].is_i64());
+        }
+        server.abort();
     }
 
     #[tokio::test]

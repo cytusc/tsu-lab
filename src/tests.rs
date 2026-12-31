@@ -115,14 +115,28 @@ async fn managed_aliases_are_checked_and_preserved() {
 
 #[tokio::test]
 async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
+    use std::{collections::HashMap, sync::Arc};
     let entries = vec![
         "tsubasa://fixture@127.0.0.1:443#A".to_owned(),
         "tsubasa://fixture@localhost:443#B".to_owned(),
         "tsubasa://fixture@missing.invalid:443#C".to_owned(),
+        "tsubasa://fixture@localhost:8443#D".to_owned(),
     ];
-    let pinned = crate::nodes::pin_nodes(crate::nodes::parse(&entries).unwrap(), |node| {
-        node.name != "C"
-    })
+    let table = Arc::new(HashMap::from([("localhost", "127.0.0.1")]));
+    let pinned = crate::nodes::pin_nodes_with(
+        crate::nodes::parse(&entries).unwrap(),
+        |node| node.name != "C",
+        move |host| {
+            let table = table.clone();
+            async move {
+                table
+                    .get(host.as_str())
+                    .ok_or("node DNS failed")?
+                    .parse()
+                    .map_err(|_| "node DNS failed")
+            }
+        },
+    )
     .await
     .unwrap();
     assert_eq!(
@@ -130,10 +144,21 @@ async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
             .iter()
             .map(|node| node.name.as_str())
             .collect::<Vec<_>>(),
-        ["A", "B"]
+        ["A", "B", "D"]
     );
     assert_eq!(pinned[0].server, "127.0.0.1:443");
     assert_eq!(pinned[1].server, "127.0.0.1:443");
+    assert_eq!(pinned[2].server, "127.0.0.1:8443");
+    let Err(error) = crate::nodes::pin_nodes_with(
+        crate::nodes::parse(&entries[..3]).unwrap(),
+        |_| true,
+        |_| async { Err("node DNS failed") },
+    )
+    .await
+    else {
+        panic!("required node DNS failure must fail startup");
+    };
+    assert_eq!(error, "node DNS failed");
 }
 
 #[tokio::test]
