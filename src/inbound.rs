@@ -2,6 +2,7 @@ use crate::{
     App, Connection,
     nodes::{Outbound, Stream},
 };
+use bytes::{BufMut, BytesMut};
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
@@ -126,18 +127,25 @@ async fn request(
     }
     Ok((host.to_owned(), port, Command::Http))
 }
+/// Initial relay scratch size. Small connections (handshakes, HTTP requests)
+/// never touch a 64 KiB allocation; bulk flows grow on demand up to
+/// `PUMP_MAX_CAP`. The `BytesMut` is reused with `clear()` so `read_buf` fills
+/// spare capacity directly from the kernel without zeroing it first.
+const PUMP_INITIAL_CAP: usize = 4 * 1024;
+const PUMP_MAX_CAP: usize = 64 * 1024;
+
 async fn pump(
     mut r: impl AsyncReadExt + Unpin,
     mut w: impl AsyncWriteExt + Unpin,
     n: &std::sync::atomic::AtomicU64,
 ) -> io::Result<()> {
-    let mut buf = vec![0; 65536];
+    let mut buf = BytesMut::with_capacity(PUMP_INITIAL_CAP);
     loop {
-        let size = r.read(&mut buf).await?;
+        let size = r.read_buf(&mut buf).await?;
         if size == 0 {
             return w.shutdown().await;
         }
-        let mut remaining = &buf[..size];
+        let mut remaining = &buf[..];
         while !remaining.is_empty() {
             let written = w.write(remaining).await?;
             if written == 0 {
@@ -145,6 +153,20 @@ async fn pump(
             }
             n.fetch_add(written as u64, Ordering::Relaxed);
             remaining = &remaining[written..];
+        }
+        // A single read filling at least half the spare capacity proves this
+        // is a sustained flow: double the slab (up to `PUMP_MAX_CAP`) so bulk
+        // transfers converge on full-sized reads in a few iterations. Short
+        // handshakes stay on the small initial slab.
+        let grow = size >= buf.capacity() / 2 && buf.capacity() < PUMP_MAX_CAP;
+        buf.clear();
+        if grow {
+            let target = (buf.capacity().saturating_mul(2)).min(PUMP_MAX_CAP);
+            if target > buf.capacity() {
+                // `reserve` guarantees `capacity - len >= additional`; with
+                // `len == 0` after `clear()`, pass the absolute target size.
+                buf.reserve(target);
+            }
         }
     }
 }
@@ -157,7 +179,6 @@ async fn pump_native_write(
     w: &mut dyn meow_common::ConnWriteHalf,
     n: &std::sync::atomic::AtomicU64,
 ) -> io::Result<()> {
-    use bytes::{BufMut, BytesMut};
     use std::future::poll_fn;
     use std::pin::Pin;
 
@@ -668,5 +689,28 @@ mod tests {
         assert!(state.pool_hits > 0, "recycled slabs should be reused");
         assert_eq!(app.up.load(Ordering::Relaxed), upload.len() as u64);
         assert_eq!(app.down.load(Ordering::Relaxed), response.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn pump_reuses_growing_slab_and_counts_bytes() {
+        let (mut src_write, src_read) = tokio::io::duplex(64 * 1024);
+        let (mut dst_read, dst_write) = tokio::io::duplex(64 * 1024);
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let payload = (0..300_000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let expected = payload.clone();
+        let src = tokio::spawn(async move {
+            src_write.write_all(&payload).await.unwrap();
+            src_write.shutdown().await.unwrap();
+        });
+        let sink = tokio::spawn(async move {
+            let mut got = Vec::new();
+            dst_read.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        pump(src_read, dst_write, &counter).await.unwrap();
+        src.await.unwrap();
+        let got = sink.await.unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(counter.load(Ordering::Relaxed), expected.len() as u64);
     }
 }

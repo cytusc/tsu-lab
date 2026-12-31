@@ -640,6 +640,67 @@ async fn write_budget_survives_draining_the_command_channel() {
 }
 
 #[tokio::test]
+async fn split_stream_writes_owned_slabs_without_copying() {
+    use meow_common::{ConnWriteHalf, WriteBytes};
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(256);
+    let (read_tx, read_rx) = mpsc::channel(16);
+    let (connected_tx, connected_rx) = oneshot::channel();
+    let capacity = Arc::new(Semaphore::new(WRITE_BUFFER_BYTES as usize));
+    let mut stream = DuplexStream::new(
+        4,
+        read_rx,
+        Arc::new(Notify::new()),
+        cmd_tx,
+        Arc::clone(&capacity),
+        connected_rx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    connected_tx.send(Ok(())).unwrap();
+    stream.wait_connected().await.unwrap();
+
+    let (mut reader, mut writer) = stream.into_split();
+    assert_eq!(
+        ConnWriteHalf::preferred_bulk_write_size(&writer),
+        Some(WRITE_BUFFER_BYTES as usize)
+    );
+    assert!(writer.write_bytes().is_some());
+
+    // The slab's heap allocation moves straight into Cmd::Write (no to_vec).
+    let mut slab = BytesMut::with_capacity(WRITE_BUFFER_BYTES as usize);
+    slab.extend_from_slice(&[0x5a; 4096]);
+    let ptr = slab.as_ptr();
+    let mut pending = Some(slab);
+    std::future::poll_fn(|cx| {
+        let wb = writer.write_bytes().expect("WriteBytes capability vanished");
+        WriteBytes::poll_write_bytes(std::pin::Pin::new(wb), cx, &mut pending)
+    })
+    .await
+    .unwrap();
+    assert!(pending.is_none());
+    let Cmd::Write { id, data, .. } = cmd_rx.try_recv().unwrap() else {
+        panic!("expected Cmd::Write");
+    };
+    assert_eq!(id, 4);
+    assert_eq!(data.as_ptr(), ptr, "slab should move without copying");
+    assert_eq!(&data[..], &[0x5a; 4096]);
+    drop(data);
+
+    // Read half operates independently of the write half.
+    read_tx.send(ReadItem::Data(vec![1, 2, 3])).await.unwrap();
+    let mut out = [0u8; 3];
+    reader.read_exact(&mut out).await.unwrap();
+    assert_eq!(out, [1, 2, 3]);
+
+    timeout(TEST_TIMEOUT, writer.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capacity.available_permits(), WRITE_BUFFER_BYTES as usize);
+    drop(read_tx);
+}
+
+#[tokio::test]
 async fn stream_limit_retries_the_intact_tcp_request() {
     let peer = peer(true, Some(0), 1).await;
     let client = peer.client(false);

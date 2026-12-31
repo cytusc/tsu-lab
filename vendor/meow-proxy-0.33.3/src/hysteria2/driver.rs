@@ -17,6 +17,7 @@ use super::tcp::{DuplexStream, WRITE_BUFFER_BYTES};
 use super::udp::note_drop;
 use super::udp::UdpCloseState;
 use super::{Config, Error, Result};
+use bytes::BytesMut;
 use meow_transport::datagram::{try_poll_recv_once, SocketIo};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -37,7 +38,7 @@ pub(crate) enum Cmd {
     },
     Write {
         id: u64,
-        data: Vec<u8>,
+        data: BytesMut,
         permit: OwnedSemaphorePermit,
     },
     RegisterUdp {
@@ -275,7 +276,7 @@ struct StreamState {
 }
 
 struct WriteChunk {
-    data: Vec<u8>,
+    data: BytesMut,
     offset: usize,
     // Returning this permit makes the corresponding bytes writable again.
     _permit: Option<OwnedSemaphorePermit>,
@@ -293,7 +294,7 @@ impl StreamState {
         Self {
             read_tx,
             out_buf: VecDeque::from([WriteChunk {
-                data: first_frame,
+                data: BytesMut::from(first_frame.as_slice()),
                 offset: 0,
                 _permit: None,
             }]),

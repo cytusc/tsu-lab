@@ -8,7 +8,8 @@ use crate::hysteria2::{gecko_packet_sizes, ObfsConfig};
 use async_trait::async_trait;
 use bytes::Bytes;
 use meow_common::{
-    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn, Result,
+    AdapterType, MeowError, Metadata, ProxyAdapter, ProxyConn, ProxyHealth, ProxyPacketConn,
+    SplitConn, Result,
 };
 use smol_str::SmolStr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -287,6 +288,24 @@ impl Unpin for Hy2Conn {}
 impl ProxyConn for Hy2Conn {
     fn remote_destination(&self) -> String {
         self.remote.clone()
+    }
+
+    /// `DuplexStream`'s read and write halves share no mutable state, so the
+    /// mutex-guarded combined form can always be split into lock-free halves
+    /// whose write half also exposes `WriteBytes` for zero-copy relay writes.
+    fn can_split(&self) -> bool {
+        true
+    }
+
+    fn into_split(self: Box<Self>) -> Option<SplitConn> {
+        let this = *self;
+        let inner = this
+            .inner
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = *Pin::into_inner(inner);
+        let (read, write) = stream.into_split();
+        Some((Box::new(read), Box::new(write)))
     }
 }
 
