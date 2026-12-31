@@ -73,7 +73,25 @@ curl.exe -X POST http://127.0.0.1:19361/subscription
 - 普通代理使用系统路由直连。Windows TUN 的 IPv4 直连绑定启动前的出口网卡，无法确定出口时拒绝直连。非 Windows TUN 尚不支持绑定直连。
 - `[route]` 的 `ipv6` 可选 `"direct"`、`"proxy"`、`"block"`。后两项要求 TUN 接管 IPv6。未指定时沿用系统 IPv6 路由，本地代理收到的 IPv6 目标默认走代理。域名预解析优先查询 A。收到有效空结果后，仅在当前出口允许 IPv6 时向同一解析器查询 AAAA。普通代理的 TCP 域名直连在 IPv4 连接失败或 250 ms 后仍未成功时，也会尝试允许的 IPv6 直连，优先使用先成功的连接。该竞速不用于 TUN、UDP 或代理节点。国内 IP 判定沿用 IPv4 表。
 - Hysteria2 在关闭预解析时可由服务端解析 UDP 域名目标。若回包来源与本次关联的域名和端口完全一致，客户端沿用原 SOCKS5 地址头。
-- Windows x64 MSVC 为本地验收平台。Linux AMD64、ARM64 及其他平台尚待构建和运行验证。
+- Windows x64 MSVC 为本地验收平台。CI 已配置 Linux x64 和 ARM64 原生构建、测试及离线检查；平台可用性以对应提交的 CI 结果为准，TUN 的实机网络验证单独进行。
+
+## Linux 构建与 CI 产物
+
+推送 `dev` 或手动触发 GitHub Actions 的 `Candidate checks` 工作流，会分别在 Ubuntu 24.04 的 x64 和 ARM64 原生运行器上执行格式检查、`cargo test --locked`、Release 构建和解包后的离线检查。Artifacts 名称为 `tsu-lab-linux-x64` 和 `tsu-lab-linux-arm64`，各含 `.tar.gz` 和对应 SHA-256 文件；包内包含程序、示例配置、README、LICENSE、NOTICE 和文件校验清单。
+
+Linux 使用 GNU/glibc 目标（`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`），基于 Ubuntu 24.04 构建，不作为 musl 静态包或旧版 glibc 兼容包。可在同架构 Ubuntu 24.04 环境执行：
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential cmake ninja-build nasm clang libclang-dev pkg-config libssl-dev perl
+export CMAKE_GENERATOR=Ninja
+cargo fmt --check
+cargo test --locked
+cargo build --release --locked
+./target/release/tsu-lab --config example.toml --check
+```
+
+从 Actions 下载对应架构的产物，先用 `sha256sum -c tsu-lab-linux-<架构>.tar.gz.sha256` 校验压缩包；解压进入包目录后执行 `sha256sum -c SHA256SUMS` 和 `./tsu-lab --config example.toml --check`。检查命令使用合成配置，不启动代理或接管路由。
 
 ## Windows x64 独立包
 
