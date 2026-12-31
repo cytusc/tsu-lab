@@ -1041,7 +1041,13 @@ fn install_anytls_bridges() {
                         + 'a,
                 >,
             > {
-                Box::pin(meow_common::connect_tcp_host(host, port))
+                Box::pin(async move {
+                    let tcp = meow_common::connect_tcp_host(host, port).await?;
+                    // The AnyTLS bridge bypasses DirectDialer, which is the
+                    // only place that disables Nagle for outbound streams.
+                    let _ = tcp.set_nodelay(true);
+                    Ok(tcp)
+                })
             }
         }
         anytls_rs::set_tcp_dialer(Arc::new(DialBridge));

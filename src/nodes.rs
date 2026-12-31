@@ -1,5 +1,5 @@
 use base64::{Engine as _, engine::general_purpose as b64};
-use meow_common::{adapter::Proxy, metadata::Metadata};
+use meow_common::{ProxyConn, adapter::Proxy, metadata::Metadata};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,13 @@ use url::Url;
 pub trait Pipe: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Pipe for T {}
 pub type Stream = Box<dyn Pipe>;
+/// A dialed outbound. Native meow-proxy connections stay concrete long
+/// enough for the relay to use lock-free halves and the zero-copy
+/// `WriteBytes` path before they are erased to a generic byte stream.
+pub enum Outbound {
+    Native(Box<dyn ProxyConn>),
+    Stream(Stream),
+}
 pub enum Engine {
     Native(Arc<dyn Proxy>),
     Tsu(crate::tsu::Client),
@@ -913,6 +920,11 @@ pub enum UdpTarget {
 }
 
 impl Node {
+    /// Native meow-proxy outbounds accept domain targets and resolve them on
+    /// the proxy server; Tsubasa keeps the local tunnel-DNS resolution path.
+    pub fn remote_dns(&self) -> bool {
+        matches!(self.engine, Engine::Native(_))
+    }
     pub async fn pin(&mut self) -> Result<()> {
         let Some(v) = self.endpoint_spec.take() else {
             return Ok(());
@@ -984,7 +996,7 @@ impl Node {
         .await
         .map_err(|_| "dial timeout")?
     }
-    pub async fn dial(&self, host: &str, port: u16) -> Result<Stream> {
+    pub async fn dial_conn(&self, host: &str, port: u16) -> Result<Outbound> {
         tokio::time::timeout(Duration::from_secs(18), async {
             match &self.engine {
                 Engine::Native(p) => {
@@ -999,14 +1011,20 @@ impl Node {
                     }
                     p.dial_tcp(&m)
                         .await
-                        .map(|s| Box::new(s) as Stream)
+                        .map(Outbound::Native)
                         .map_err(dial_failure)
                 }
-                Engine::Tsu(c) => c.dial(host, port).await,
+                Engine::Tsu(c) => c.dial(host, port).await.map(Outbound::Stream),
             }
         })
         .await
         .map_err(|_| "dial timeout")?
+    }
+    pub async fn dial(&self, host: &str, port: u16) -> Result<Stream> {
+        match self.dial_conn(host, port).await? {
+            Outbound::Native(conn) => Ok(Box::new(conn) as Stream),
+            Outbound::Stream(stream) => Ok(stream),
+        }
     }
     /// Derives per-node probe secrets outside the measured round trip.
     pub async fn warm_protocol(&self) {

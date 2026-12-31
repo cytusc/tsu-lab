@@ -1,4 +1,7 @@
-use crate::{App, Connection, nodes::Stream};
+use crate::{
+    App, Connection,
+    nodes::{Outbound, Stream},
+};
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
@@ -123,6 +126,112 @@ async fn request(
     }
     Ok((host.to_owned(), port, Command::Http))
 }
+async fn pump(
+    mut r: impl AsyncReadExt + Unpin,
+    mut w: impl AsyncWriteExt + Unpin,
+    n: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
+    let mut buf = vec![0; 65536];
+    loop {
+        let size = r.read(&mut buf).await?;
+        if size == 0 {
+            return w.shutdown().await;
+        }
+        let mut remaining = &buf[..size];
+        while !remaining.is_empty() {
+            let written = w.write(remaining).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            n.fetch_add(written as u64, Ordering::Relaxed);
+            remaining = &remaining[written..];
+        }
+    }
+}
+// Native proxy connections keep their capability interface through the
+// split: lock-free halves when the transport supports it, and the
+// owned-buffer `WriteBytes` slot path (headroom + slab recycling) when
+// the protocol exposes it.
+async fn pump_native_write(
+    r: &mut (impl AsyncReadExt + Unpin),
+    w: &mut dyn meow_common::ConnWriteHalf,
+    n: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
+    use bytes::{BufMut, BytesMut};
+    use std::future::poll_fn;
+    use std::pin::Pin;
+
+    if w.write_bytes().is_none() {
+        return pump(r, &mut *w, n).await;
+    }
+    let headroom = w.write_bytes().map_or(0, |wb| wb.want_write_headroom());
+    let preferred = w.preferred_bulk_write_size();
+    let mut chunk = preferred.unwrap_or(64 * 1024).clamp(1, 64 * 1024);
+    if preferred.is_none() && headroom > 0 && chunk + headroom > 64 * 1024 {
+        chunk = (64 * 1024 - headroom).max(1);
+    }
+    let min_cap = headroom + chunk;
+    loop {
+        let mut slot = match w.write_bytes().and_then(|wb| wb.take_write_buf(min_cap)) {
+            Some(mut buf) if buf.capacity() >= min_cap => {
+                buf.clear();
+                buf
+            }
+            _ => BytesMut::with_capacity(min_cap),
+        };
+        slot.resize(headroom, 0);
+        let mut limited = (&mut slot).limit(chunk);
+        let size = r.read_buf(&mut limited).await?;
+        drop(limited);
+        if size == 0 {
+            return w.shutdown().await;
+        }
+        let mut pending = Some(slot);
+        while pending.is_some() {
+            let before = pending.as_ref().map_or(0, |b| b.len() - headroom);
+            let result = poll_fn(|cx| {
+                let wb = w.write_bytes().expect("WriteBytes capability vanished");
+                Pin::new(wb).poll_write_bytes(cx, &mut pending)
+            })
+            .await;
+            result?;
+            let after = pending.as_ref().map_or(0, |b| b.len() - headroom);
+            let sent = before.saturating_sub(after);
+            if sent > 0 {
+                n.fetch_add(sent as u64, Ordering::Relaxed);
+            } else if pending.is_some() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+    }
+}
+async fn relay_native(
+    conn: Box<dyn meow_common::ProxyConn>,
+    read: &mut (impl AsyncReadExt + Unpin),
+    write: &mut (impl AsyncWriteExt + Unpin),
+    app: &App,
+) -> io::Result<()> {
+    if conn.can_split() {
+        let Some((mut remote_read, mut remote_write)) = conn.into_split() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "proxy connection split failed",
+            ));
+        };
+        tokio::try_join!(
+            pump_native_write(read, &mut *remote_write, &app.up),
+            pump(&mut remote_read, &mut *write, &app.down)
+        )?;
+        return Ok(());
+    }
+    let mut conn = conn;
+    let (mut remote_read, mut remote_write) = tokio::io::split(&mut conn);
+    tokio::try_join!(
+        pump(read, &mut remote_write, &app.up),
+        pump(&mut remote_read, &mut *write, &app.down)
+    )?;
+    Ok(())
+}
 async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     let local = c.peer_addr()?;
     let (read, mut write) = c.split();
@@ -152,7 +261,7 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     }
     let http = command == Command::Http;
     let mut lane: Option<String> = None;
-    let opened: std::result::Result<(Stream, Option<Arc<crate::nodes::Node>>), String> =
+    let opened: std::result::Result<(Outbound, Option<Arc<crate::nodes::Node>>), String> =
         match app.route(&host, port).await {
             crate::RouteDecision::Block => {
                 let reply: &[u8] = if http {
@@ -168,7 +277,7 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
             }
             crate::RouteDecision::Direct => crate::direct::tcp(&app, &host, port)
                 .await
-                .map(|stream| (Box::new(stream) as Stream, None))
+                .map(|stream| (Outbound::Stream(Box::new(stream) as Stream), None))
                 .map_err(|error| error.to_string()),
             crate::RouteDecision::Node {
                 node,
@@ -176,13 +285,13 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
                 lane: used,
             } => {
                 lane = used;
-                node.dial(&host, port)
+                node.dial_conn(&host, port)
                     .await
                     .map(|stream| (stream, Some(node)))
                     .map_err(|reason| reason.to_owned())
             }
         };
-    let (mut remote, node) = match opened {
+    let (remote, node) = match opened {
         Ok(pair) => pair,
         Err(reason) => {
             let reply: &[u8] = if http {
@@ -232,33 +341,18 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         }
     }
     let _entry = Entry(app.clone(), local);
-    let (mut x, mut y) = tokio::io::split(&mut remote);
-    async fn pump(
-        mut r: impl AsyncReadExt + Unpin,
-        mut w: impl AsyncWriteExt + Unpin,
-        n: &std::sync::atomic::AtomicU64,
-    ) -> io::Result<()> {
-        let mut buf = vec![0; 65536];
-        loop {
-            let size = r.read(&mut buf).await?;
-            if size == 0 {
-                return w.shutdown().await;
-            }
-            let mut remaining = &buf[..size];
-            while !remaining.is_empty() {
-                let written = w.write(remaining).await?;
-                if written == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                n.fetch_add(written as u64, Ordering::Relaxed);
-                remaining = &remaining[written..];
-            }
+    match remote {
+        Outbound::Stream(mut stream) => {
+            let (mut x, mut y) = tokio::io::split(&mut stream);
+            tokio::try_join!(
+                pump(&mut read, &mut y, &app.up),
+                pump(&mut x, &mut write, &app.down)
+            )?;
+        }
+        Outbound::Native(conn) => {
+            relay_native(conn, &mut read, &mut write, &app).await?;
         }
     }
-    tokio::try_join!(
-        pump(&mut read, &mut y, &app.up),
-        pump(&mut x, &mut write, &app.down)
-    )?;
     Ok(())
 }
 pub async fn run(listener: TcpListener, app: App) -> io::Result<()> {
@@ -343,5 +437,236 @@ mod tests {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
             }
         }
+    }
+
+    #[derive(Default)]
+    struct FakeWriteState {
+        accepted: Vec<u8>,
+        pool: Vec<bytes::BytesMut>,
+        pool_hits: usize,
+        shutdown: bool,
+        pending_once: bool,
+    }
+
+    struct FakeRead {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for FakeRead {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let take = (self.data.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FakeWrite {
+        state: Arc<std::sync::Mutex<FakeWriteState>>,
+        headroom: usize,
+        limit: usize,
+        chunk: usize,
+    }
+
+    impl tokio::io::AsyncWrite for FakeWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.state.lock().unwrap().accepted.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.state.lock().unwrap().shutdown = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl meow_common::WriteBytes for FakeWrite {
+        fn poll_write_bytes(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &mut Option<bytes::BytesMut>,
+        ) -> std::task::Poll<io::Result<()>> {
+            use bytes::BufMut;
+            let this = self.get_mut();
+            {
+                let mut state = this.state.lock().unwrap();
+                if state.pending_once {
+                    state.pending_once = false;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+            }
+            let Some(slot) = bytes.take() else {
+                return std::task::Poll::Ready(Ok(()));
+            };
+            assert!(slot.len() >= this.headroom);
+            assert!(
+                slot[..this.headroom].iter().all(|&b| b == 0),
+                "slot must keep reserved headroom"
+            );
+            let payload = &slot[this.headroom..];
+            let take = payload.len().min(this.limit);
+            let mut state = this.state.lock().unwrap();
+            state.accepted.extend_from_slice(&payload[..take]);
+            if take == payload.len() {
+                let mut slab = slot;
+                slab.clear();
+                state.pool.push(slab);
+            } else {
+                let mut rest = bytes::BytesMut::with_capacity(this.headroom + this.chunk);
+                rest.put_bytes(0, this.headroom);
+                rest.extend_from_slice(&payload[take..]);
+                *bytes = Some(rest);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn want_write_headroom(&self) -> usize {
+            self.headroom
+        }
+        fn take_write_buf(&mut self, min_cap: usize) -> Option<bytes::BytesMut> {
+            let mut state = self.state.lock().unwrap();
+            let index = state
+                .pool
+                .iter()
+                .rposition(|buf| buf.capacity() >= min_cap)?;
+            state.pool_hits += 1;
+            Some(state.pool.swap_remove(index))
+        }
+        fn recycles_write_bufs(&self) -> bool {
+            true
+        }
+    }
+
+    impl meow_common::ConnWriteHalf for FakeWrite {
+        fn write_bytes(&mut self) -> Option<&mut dyn meow_common::WriteBytes> {
+            Some(self)
+        }
+        fn preferred_bulk_write_size(&self) -> Option<usize> {
+            Some(self.chunk)
+        }
+    }
+
+    struct FakeConn {
+        read: FakeRead,
+        state: Arc<std::sync::Mutex<FakeWriteState>>,
+        headroom: usize,
+        limit: usize,
+        chunk: usize,
+    }
+
+    impl tokio::io::AsyncRead for FakeConn {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.read).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FakeConn {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let state = self.state.clone();
+            let headroom = self.headroom;
+            let limit = self.limit;
+            let chunk = self.chunk;
+            let mut w = FakeWrite {
+                state,
+                headroom,
+                limit,
+                chunk,
+            };
+            std::pin::Pin::new(&mut w).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.state.lock().unwrap().shutdown = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl meow_common::ProxyConn for FakeConn {
+        fn can_split(&self) -> bool {
+            true
+        }
+        fn into_split(self: Box<Self>) -> Option<meow_common::SplitConn> {
+            let this = *self;
+            Some((
+                Box::new(this.read),
+                Box::new(FakeWrite {
+                    state: this.state,
+                    headroom: this.headroom,
+                    limit: this.limit,
+                    chunk: this.chunk,
+                }),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn native_relay_uses_split_and_write_bytes_slots() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut local_read, mut local_write) = tokio::io::split(server);
+        let response = b"server-response-payload".to_vec();
+        let state = Arc::new(std::sync::Mutex::new(FakeWriteState::default()));
+        state.lock().unwrap().pending_once = true;
+        let conn = Box::new(FakeConn {
+            read: FakeRead {
+                data: response.clone(),
+                pos: 0,
+            },
+            state: state.clone(),
+            headroom: 7,
+            limit: 300,
+            chunk: 1024,
+        });
+        let app = Arc::new(crate::tests::direct_kernel());
+        let relay_app = app.clone();
+        let relay = tokio::spawn(async move {
+            relay_native(conn, &mut local_read, &mut local_write, &relay_app).await
+        });
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let upload = (0..5000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        client_write.write_all(&upload).await.unwrap();
+        client_write.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client_read.read_to_end(&mut got).await.unwrap();
+        relay.await.unwrap().unwrap();
+        assert_eq!(got, response);
+        let state = state.lock().unwrap();
+        assert_eq!(state.accepted, upload);
+        assert!(state.shutdown);
+        assert!(state.pool_hits > 0, "recycled slabs should be reused");
+        assert_eq!(app.up.load(Ordering::Relaxed), upload.len() as u64);
+        assert_eq!(app.down.load(Ordering::Relaxed), response.len() as u64);
     }
 }

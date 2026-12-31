@@ -4,16 +4,51 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 // Split only the prefixes containing an exception. All routes belong to the
 // transient Wintun interface, so a process kill needs no physical NIC rollback.
 fn split(base: u32, bits: u32, skip: &[(u32, u32)], out: &mut Vec<String>) {
+    let mut sorted = skip.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(b);
+            continue;
+        }
+        merged.push((a, b));
+    }
+    split_sorted(base, bits, &merged, out);
+}
+
+fn split_sorted(base: u32, bits: u32, skip: &[(u32, u32)], out: &mut Vec<String>) {
     let last = base | u32::MAX.checked_shr(bits).unwrap_or(0);
-    if skip.iter().any(|&(a, b)| a <= base && last <= b) {
+    // Exceptions are sorted and merged, so only nearby entries can overlap
+    // this prefix; this keeps large node lists from scanning every exception
+    // at every level of the prefix tree.
+    let start = skip.partition_point(|&(a, _)| a < base).saturating_sub(1);
+    let mut covered = false;
+    let mut any = false;
+    for &(a, b) in &skip[start..] {
+        if a > last {
+            break;
+        }
+        if b < base {
+            continue;
+        }
+        any = true;
+        if a <= base && last <= b {
+            covered = true;
+            break;
+        }
+    }
+    if covered {
         return;
     }
-    if bits > 0 && !skip.iter().any(|&(a, b)| a <= last && base <= b) {
+    if bits > 0 && !any {
         out.push(format!("{}/{bits}", Ipv4Addr::from(base)));
         return;
     }
-    split(base, bits + 1, skip, out);
-    split(base | (1 << (31 - bits)), bits + 1, skip, out);
+    split_sorted(base, bits + 1, skip, out);
+    split_sorted(base | (1 << (31 - bits)), bits + 1, skip, out);
 }
 
 fn range(s: &str) -> Result<(u32, u32)> {
@@ -529,6 +564,29 @@ fn managed_routes_exclude_only_owned_exceptions() {
     );
     let ranges: Vec<_> = routes.iter().map(|s| range(s).unwrap()).collect();
     for ip in ["192.0.2.9", "10.2.1.1"] {
+        let (i, _) = range(ip).unwrap();
+        assert!(!ranges.iter().any(|&(a, b)| a <= i && i <= b));
+    }
+    assert_eq!(
+        ranges
+            .iter()
+            .map(|&(a, b)| u64::from(b - a) + 1)
+            .sum::<u64>(),
+        (1u64 << 32) - 65537
+    );
+}
+
+#[test]
+fn split_merges_unsorted_and_overlapping_exceptions() {
+    let skip = [
+        range("10.2.1.0/24").unwrap(),
+        range("192.0.2.9").unwrap(),
+        range("10.2.0.0/16").unwrap(),
+    ];
+    let mut routes = Vec::new();
+    split(0, 0, &skip, &mut routes);
+    let ranges: Vec<_> = routes.iter().map(|s| range(s).unwrap()).collect();
+    for ip in ["10.2.1.7", "192.0.2.9"] {
         let (i, _) = range(ip).unwrap();
         assert!(!ranges.iter().any(|&(a, b)| a <= i && i <= b));
     }

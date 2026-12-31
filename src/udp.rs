@@ -201,7 +201,7 @@ async fn flow_app(
             let sender = flow.sender();
             let send = async move {
                 while let Ok(Some(payload)) = timeout(IDLE, rx.recv()).await {
-                    if sender.send(&payload).await.is_err() {
+                    if sender.send_owned(payload).await.is_err() {
                         break;
                     }
                 }

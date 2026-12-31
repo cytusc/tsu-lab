@@ -79,7 +79,9 @@ pub enum Way {
 #[derive(Clone, Debug)]
 struct Match {
     way: Way,
-    rule: String,
+    // Rule lists reuse one shared text across every entry instead of cloning
+    // the rule line for each name or keyword.
+    rule: Arc<str>,
 }
 
 #[derive(Default)]
@@ -290,7 +292,7 @@ impl Rules {
         };
         let matched = Match {
             way,
-            rule: line.trim().to_owned(),
+            rule: Arc::from(line.trim()),
         };
         match kind.as_str() {
             "domain" | "full" => {
@@ -478,7 +480,7 @@ fn skip_name(p: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-fn parse_addresses(resp: &[u8], query: &[u8], qtype: u16) -> DnsAnswer {
+fn parse_addresses(resp: &[u8], query: &[u8], qtype: u16) -> Option<Vec<IpAddr>> {
     if resp.len() < query.len()
         || resp[..2] != query[..2]
         || resp[2] & 0xfa != 0x80
@@ -511,7 +513,9 @@ fn parse_addresses(resp: &[u8], query: &[u8], qtype: u16) -> DnsAnswer {
     Some(out)
 }
 
-type DnsAnswer = Option<Vec<IpAddr>>;
+// Answers are shared across cache hits so resolving a cached name does not
+// allocate or copy its address list.
+type DnsAnswer = Option<Arc<[IpAddr]>>;
 type DnsEntry = Arc<tokio::sync::OnceCell<(Instant, DnsAnswer)>>;
 
 #[derive(Default)]
@@ -536,12 +540,11 @@ impl DnsCache {
         }
     }
 
-    async fn lookup(
-        &self,
-        exit: Option<[u8; 32]>,
-        host: &str,
-        query: impl Future<Output = DnsAnswer>,
-    ) -> DnsAnswer {
+    async fn lookup<F, Fut>(&self, exit: Option<[u8; 32]>, host: &str, query: F) -> DnsAnswer
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = DnsAnswer>,
+    {
         let host_key = Self::host_key(host);
         let cell = {
             let mut store = self.entries.lock().unwrap();
@@ -579,8 +582,8 @@ impl DnsCache {
         };
         // Only the initializer dials. Cancellation lets another waiter take over.
         let (_, answer) = cell
-            .get_or_init(|| async {
-                let answer = query.await;
+            .get_or_init(|| async move {
+                let answer = query().await;
                 (Instant::now(), answer)
             })
             .await;
@@ -595,7 +598,7 @@ impl DnsCache {
         };
         for cell in exits.values() {
             if let Some((_, Some(ips))) = cell.get() {
-                for ip in ips {
+                for ip in ips.iter() {
                     let text = ip.to_string();
                     if !out.contains(&text) {
                         out.push(text);
@@ -623,11 +626,11 @@ struct Decision {
 
 #[derive(Default)]
 struct Counters {
-    questions: u64,
-    proxy: u64,
-    direct: u64,
-    domestic: u64,
-    block: u64,
+    questions: std::sync::atomic::AtomicU64,
+    proxy: std::sync::atomic::AtomicU64,
+    direct: std::sync::atomic::AtomicU64,
+    domestic: std::sync::atomic::AtomicU64,
+    block: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Serialize)]
@@ -652,7 +655,7 @@ pub struct Policy {
     cache: DnsCache,
     direct_v6: DnsCache,
     decisions: Mutex<VecDeque<Decision>>,
-    counters: Mutex<Counters>,
+    counters: Counters,
 }
 
 impl Policy {
@@ -777,7 +780,7 @@ impl Policy {
             cache: DnsCache::default(),
             direct_v6: DnsCache::default(),
             decisions: Mutex::new(VecDeque::new()),
-            counters: Mutex::new(Counters::default()),
+            counters: Counters::default(),
         })
     }
 
@@ -854,13 +857,13 @@ impl Policy {
         if !self.names_enabled {
             return None;
         }
-        let c = self.counters.lock().unwrap();
+        use std::sync::atomic::Ordering::Relaxed;
         Some(NamesStats {
-            questions: c.questions,
-            proxy: c.proxy,
-            direct: c.direct,
-            domestic: c.domestic,
-            blocked: c.block,
+            questions: self.counters.questions.load(Relaxed),
+            proxy: self.counters.proxy.load(Relaxed),
+            direct: self.counters.direct.load(Relaxed),
+            domestic: self.counters.domestic.load(Relaxed),
+            blocked: self.counters.block.load(Relaxed),
         })
     }
 
@@ -882,21 +885,15 @@ impl Policy {
             Way::Proxy => ("proxy", None),
             Way::Lane(lane) => ("proxy", Some(lane.clone())),
         };
-        {
-            let mut c = self.counters.lock().unwrap();
-            c.questions += 1;
-            match verdict {
-                "proxy" => c.proxy += 1,
-                "direct" => c.direct += 1,
-                "domestic" => c.domestic += 1,
-                _ => c.block += 1,
-            }
+        use std::sync::atomic::Ordering::Relaxed;
+        self.counters.questions.fetch_add(1, Relaxed);
+        match verdict {
+            "proxy" => &self.counters.proxy,
+            "direct" => &self.counters.direct,
+            "domestic" => &self.counters.domestic,
+            _ => &self.counters.block,
         }
-        let addrs = if host.parse::<IpAddr>().is_ok() {
-            Vec::new()
-        } else {
-            self.cached_addrs(host)
-        };
+        .fetch_add(1, Relaxed);
         let now = SystemTime::now();
         let mut recent = self.decisions.lock().unwrap();
         if let Some(front) = recent.front_mut()
@@ -911,9 +908,13 @@ impl Policy {
         {
             front.count = front.count.saturating_add(1);
             front.at = now;
-            front.addrs = addrs;
             return;
         }
+        let addrs = if host.parse::<IpAddr>().is_ok() {
+            Vec::new()
+        } else {
+            self.cached_addrs(host)
+        };
         recent.push_front(Decision {
             at: now,
             name: host.to_owned(),
@@ -949,14 +950,15 @@ impl Policy {
         let host = host.trim().trim_end_matches('.');
         let (way, by) = if let Ok(ip) = host.parse::<IpAddr>() {
             match ip {
-                IpAddr::V6(_) => match self.ipv6.clone().unwrap_or(Way::Proxy) {
-                    Way::Direct => (Way::Direct, "IPv6 直连"),
-                    Way::Block => (Way::Block, "IPv6 拦截"),
-                    other => (other, "IPv6 默认出口"),
+                IpAddr::V6(_) => match self.ipv6.as_ref() {
+                    Some(Way::Direct) => (Way::Direct, "IPv6 直连"),
+                    Some(Way::Block) => (Way::Block, "IPv6 拦截"),
+                    Some(other) => (other.clone(), "IPv6 默认出口"),
+                    None => (Way::Proxy, "IPv6 默认出口"),
                 },
                 IpAddr::V4(ip) => {
                     if let Some(matched) = self.rules.lookup_ip(ip) {
-                        (matched.way.clone(), matched.rule.as_str())
+                        (matched.way.clone(), matched.rule.as_ref())
                     } else if self.in_direct(ip) {
                         (Way::Direct, "直连网段")
                     } else if self.domestic && is_cn(ip) {
@@ -967,7 +969,7 @@ impl Policy {
                 }
             }
         } else if let Some(matched) = self.rules.lookup_name(host) {
-            (matched.way.clone(), matched.rule.as_str())
+            (matched.way.clone(), matched.rule.as_ref())
         } else if self.domestic
             && self.names_auto
             && let Some(ips) = self.resolve_domestic(host).await
@@ -993,13 +995,15 @@ impl Policy {
 
     pub async fn resolve_domestic(&self, host: &str) -> DnsAnswer {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            return Some(vec![ip.into()]);
+            return Some(Arc::from([IpAddr::from(ip)]));
         }
         self.cache
-            .lookup(None, host, async {
+            .lookup(None, host, || async {
                 let allow_v6 = matches!(self.ipv6, None | Some(Way::Direct));
-                resolve_addresses(&DOMESTIC_DNS, allow_v6, |server, family| {
-                    query_udp(server, host, family)
+                let owned = host.to_owned();
+                resolve_addresses(&DOMESTIC_DNS, allow_v6, move |server, family| {
+                    let host = owned.clone();
+                    async move { query_udp(server, &host, family).await }
                 })
                 .await
             })
@@ -1008,13 +1012,28 @@ impl Policy {
 
     pub async fn resolve_direct_v6(&self, host: &str) -> DnsAnswer {
         self.direct_v6
-            .lookup(None, host, async {
+            .lookup(None, host, || async {
+                use tokio::task::JoinSet;
+                let mut tasks = JoinSet::new();
                 for server in DOMESTIC_DNS {
-                    if let Some(ips) = query_udp(server, host, AAAA).await {
-                        return Some(ips);
+                    let host = host.to_owned();
+                    tasks.spawn(async move { query_udp(server, &host, AAAA).await });
+                }
+                let mut any_some = false;
+                while let Some(joined) = tasks.join_next().await {
+                    if let Ok(Some(ips)) = joined {
+                        if !ips.is_empty() {
+                            tasks.abort_all();
+                            return Some(ips);
+                        }
+                        any_some = true;
                     }
                 }
-                None
+                if any_some {
+                    Some(Arc::from(Vec::<IpAddr>::new()))
+                } else {
+                    None
+                }
             })
             .await
     }
@@ -1023,16 +1042,21 @@ impl Policy {
         if !self.names_enabled || host.parse::<IpAddr>().is_ok() {
             return None;
         }
+        let id = node.connection_id;
         self.cache
-            .lookup(Some(node.connection_id), host, async {
+            .lookup(Some(id), host, || async {
                 let servers = if self.dns.is_empty() {
                     &[Ipv4Addr::new(8, 8, 8, 8)][..]
                 } else {
                     &self.dns
                 };
                 let allow_v6 = matches!(self.ipv6, None | Some(Way::Proxy));
-                resolve_addresses(servers, allow_v6, |server, family| async move {
-                    query_tcp(node, server, host, family).await.ok()
+                let owned = host.to_owned();
+                let node = node.clone();
+                resolve_addresses(servers, allow_v6, move |server, family| {
+                    let node = node.clone();
+                    let host = owned.clone();
+                    async move { query_tcp(&node, server, &host, family).await.ok() }
                 })
                 .await
             })
@@ -1040,22 +1064,56 @@ impl Policy {
     }
 }
 
-async fn resolve_addresses<F: Future<Output = DnsAnswer> + Send>(
+async fn resolve_addresses<F>(
     servers: &[Ipv4Addr],
     allow_v6: bool,
-    query: impl Fn(Ipv4Addr, u16) -> F,
-) -> DnsAnswer {
+    query: impl Fn(Ipv4Addr, u16) -> F + Send + Sync + 'static,
+) -> DnsAnswer
+where
+    F: Future<Output = DnsAnswer> + Send + 'static,
+{
+    use tokio::task::JoinSet;
+    if servers.is_empty() {
+        return None;
+    }
+    if servers.len() == 1 {
+        let server = servers[0];
+        return match query(server, A).await {
+            Some(ips) if !ips.is_empty() || !allow_v6 => Some(ips),
+            Some(_) => query(server, AAAA).await,
+            None => None,
+        };
+    }
+    let query = Arc::new(query);
+    let mut tasks = JoinSet::new();
     for &server in servers {
-        if let Some(ips) = query(server, A).await {
-            if !ips.is_empty() || !allow_v6 {
-                return Some(ips);
+        let query = query.clone();
+        tasks.spawn(async move {
+            match query(server, A).await {
+                Some(ips) if !ips.is_empty() || !allow_v6 => Some(ips),
+                Some(_) => query(server, AAAA).await,
+                None => None,
             }
-            if let Some(v6) = query(server, AAAA).await {
-                return Some(v6);
+        });
+    }
+    let mut any_some = false;
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok(answer) = joined {
+            match answer {
+                Some(ips) if !ips.is_empty() => {
+                    tasks.abort_all();
+                    return Some(ips);
+                }
+                Some(_) => any_some = true,
+                None => {}
             }
         }
     }
-    None
+    if any_some {
+        Some(Arc::from(Vec::<IpAddr>::new()))
+    } else {
+        None
+    }
 }
 
 async fn query_udp(server: Ipv4Addr, host: &str, qtype: u16) -> DnsAnswer {
@@ -1074,7 +1132,7 @@ async fn query_udp(server: Ipv4Addr, host: &str, qtype: u16) -> DnsAnswer {
             .ok()?
             .ok()?;
         if let Some(ips) = parse_addresses(&buf[..n], &query, qtype) {
-            return Some(ips);
+            return Some(ips.into());
         }
     }
 }
@@ -1092,7 +1150,7 @@ async fn query_tcp(
     server: Ipv4Addr,
     host: &str,
     qtype: u16,
-) -> Result<Vec<IpAddr>, &'static str> {
+) -> Result<Arc<[IpAddr]>, &'static str> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let id = rand_core::RngCore::next_u32(&mut rand_core::OsRng) as u16;
     let query = dns_query(host, id, qtype).ok_or("invalid DNS name")?;
@@ -1114,7 +1172,9 @@ async fn query_tcp(
             .read_exact(&mut resp)
             .await
             .map_err(|_| "DNS read failed")?;
-        parse_addresses(&resp, &query, qtype).ok_or("invalid DNS answer")
+        parse_addresses(&resp, &query, qtype)
+            .map(Arc::from)
+            .ok_or("invalid DNS answer")
     };
     tokio::time::timeout(Duration::from_millis(2800), work)
         .await
@@ -1153,7 +1213,9 @@ mod tests {
         let ip: IpAddr = "2001:db8::1".parse().unwrap();
         policy
             .cache
-            .lookup(Some([1; 32]), "fixture.test", async { Some(vec![ip]) })
+            .lookup(Some([1; 32]), "fixture.test", || async {
+                Some(vec![ip].into())
+            })
             .await;
         let names = policy.recent_names();
         assert_eq!(names[0]["type"], "AAAA");
@@ -1165,20 +1227,83 @@ mod tests {
     async fn ipv6_only_fallback_obeys_route_and_skips_dual_stack() {
         let servers = [Ipv4Addr::LOCALHOST];
         let v6 = IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
-        let query = |_, qtype| async move { Some(if qtype == A { vec![] } else { vec![v6] }) };
+        let query = move |_, qtype| async move {
+            Some(if qtype == A {
+                Vec::new().into()
+            } else {
+                vec![v6].into()
+            })
+        };
         assert_eq!(
             resolve_addresses(&servers, true, query).await,
-            Some(vec![v6])
+            Some(vec![v6].into())
         );
         assert_eq!(
             resolve_addresses(&servers, false, query).await,
-            Some(vec![])
+            Some(Vec::new().into())
         );
-        let dual = |_, qtype| async move {
+        let dual = move |_, qtype| async move {
             assert_eq!(qtype, A);
-            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into())
         };
         assert!(resolve_addresses(&servers, true, dual).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn dns_server_race_returns_fast_answer_without_waiting_for_slow_server() {
+        let slow = Ipv4Addr::new(192, 0, 2, 1);
+        let fast = Ipv4Addr::new(192, 0, 2, 2);
+        let answer: IpAddr = "198.51.100.7".parse().unwrap();
+        let query = move |server: Ipv4Addr, qtype: u16| async move {
+            if server == slow {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            (qtype == A).then(|| vec![answer].into())
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            resolve_addresses(&[slow, fast], true, query),
+        )
+        .await
+        .expect("slow server must not delay the race");
+        assert_eq!(result, Some(vec![answer].into()));
+    }
+
+    #[tokio::test]
+    async fn dns_server_race_falls_back_to_ipv6_without_waiting() {
+        let slow = Ipv4Addr::new(192, 0, 2, 3);
+        let fast = Ipv4Addr::new(192, 0, 2, 4);
+        let v6: IpAddr = "2001:db8::9".parse().unwrap();
+        let query = move |server: Ipv4Addr, qtype: u16| async move {
+            if qtype == A {
+                return Some(Vec::new().into());
+            }
+            if server == slow {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Some(vec![v6].into())
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            resolve_addresses(&[slow, fast], true, query),
+        )
+        .await
+        .expect("slow IPv6 fallback must not delay the race");
+        assert_eq!(result, Some(vec![v6].into()));
+    }
+
+    #[tokio::test]
+    async fn dns_server_race_preserves_empty_and_failure_results() {
+        let servers = [Ipv4Addr::new(192, 0, 2, 5)];
+        let empty = |_server: Ipv4Addr, qtype: u16| async move {
+            (qtype == A).then(|| Vec::<IpAddr>::new().into())
+        };
+        assert_eq!(
+            resolve_addresses(&servers, false, empty).await,
+            Some(Vec::new().into())
+        );
+        let failing = |_server: Ipv4Addr, _qtype: u16| async move { None };
+        assert_eq!(resolve_addresses(&servers, true, failing).await, None);
     }
 
     #[test]
@@ -1205,31 +1330,34 @@ mod tests {
         let query = || async {
             calls.set(calls.get() + 1);
             tokio::task::yield_now().await;
-            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)].into())
         };
         let (first, second) = tokio::join!(
-            cache.lookup(Some([1; 32]), "Example.org", query()),
-            cache.lookup(Some([1; 32]), "example.org", query()),
+            cache.lookup(Some([1; 32]), "Example.org", query),
+            cache.lookup(Some([1; 32]), "example.org", query),
         );
         assert_eq!(first, second);
         assert_eq!(calls.get(), 1);
-        cache.lookup(None, "example.org", query()).await;
-        cache.lookup(Some([2; 32]), "example.org", query()).await;
+        cache.lookup(None, "example.org", query).await;
+        cache.lookup(Some([2; 32]), "example.org", query).await;
         assert_eq!(calls.get(), 3);
     }
 
     #[tokio::test]
     async fn dns_cancelled_initializer_can_retry_and_cache_failure() {
         let cache = DnsCache::default();
-        let pending = cache.lookup(None, "demo.test", std::future::pending());
+        let pending = cache.lookup(None, "demo.test", || std::future::pending());
         tokio::select! {
             biased;
             _ = pending => panic!("unexpected answer"),
             _ = tokio::task::yield_now() => {}
         }
-        assert_eq!(cache.lookup(None, "demo.test", async { None }).await, None);
+        assert_eq!(
+            cache.lookup(None, "demo.test", || async { None }).await,
+            None
+        );
         let hit = cache
-            .lookup(None, "demo.test", async { panic!("duplicate query") })
+            .lookup(None, "demo.test", || async { panic!("duplicate query") })
             .await;
         assert_eq!(hit, None);
     }
@@ -1241,6 +1369,31 @@ mod tests {
         let nodes = crate::nodes::parse(&["socks5://127.0.0.1:1080".to_owned()]).unwrap();
         let host = crate::resolve_tunnel(&policy, &nodes[0], "example.org").await;
         assert_eq!(host, "example.org");
+        assert!(policy.cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_route_keeps_domain_without_tunnel_dns() {
+        let doc = "[names]\nenabled = true".parse().unwrap();
+        let policy = Policy::load(&doc, &[], Path::new(".")).unwrap();
+        let nodes = crate::nodes::parse(&[
+            "socks5://127.0.0.1:1080".to_owned(),
+            "tsubasa://fixture@127.0.0.1:15100#tsu".to_owned(),
+        ])
+        .unwrap();
+        assert!(nodes[0].remote_dns());
+        assert!(!nodes[1].remote_dns());
+        let host = tokio::time::timeout(
+            Duration::from_millis(100),
+            crate::resolve_tunnel(&policy, &nodes[0], "example.org"),
+        )
+        .await
+        .expect("native route must not wait for tunnel DNS");
+        assert_eq!(host, "example.org");
+        // Native routes neither block on nor populate the tunnel DNS cache.
+        assert!(policy.cache.is_empty());
+        let ip = crate::resolve_tunnel(&policy, &nodes[0], "198.51.100.9").await;
+        assert_eq!(ip, "198.51.100.9");
         assert!(policy.cache.is_empty());
     }
 

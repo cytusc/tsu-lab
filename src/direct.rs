@@ -84,9 +84,9 @@ pub fn before_tun() -> Option<Egress> {
     None
 }
 
-async fn targets(app: &crate::Kernel, host: &str) -> io::Result<Vec<IpAddr>> {
+async fn targets(app: &crate::Kernel, host: &str) -> io::Result<std::sync::Arc<[IpAddr]>> {
     if let Ok(ip) = host.parse() {
-        return Ok(vec![ip]);
+        return Ok(std::sync::Arc::from([ip]));
     }
     let policy = app.policy.as_ref().ok_or(io::ErrorKind::NotConnected)?;
     let ips = policy
@@ -117,7 +117,7 @@ pub async fn tcp(app: &crate::Kernel, host: &str, port: u16) -> io::Result<tokio
     };
     race_direct(primary, async {
         let v6 = policy.resolve_direct_v6(host).await.unwrap_or_default();
-        connect_all(app, v6.into_iter(), port).await
+        connect_all(app, v6.iter().copied(), port).await
     })
     .await
 }
@@ -152,26 +152,62 @@ async fn connect_all(
     ips: impl Iterator<Item = IpAddr>,
     port: u16,
 ) -> io::Result<tokio::net::TcpStream> {
-    let mut last = io::ErrorKind::AddrNotAvailable.into();
+    let ips = ips.collect::<Vec<_>>();
+    if ips.is_empty() {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    if ips.len() == 1 {
+        return connect_one(app, ips[0], port).await;
+    }
+    // Multiple addresses are raced instead of waiting for a dead first
+    // address to time out before trying the next one.
+    let tun_egress = if app.tun { Some(egress(app)?) } else { None };
+    let mut tasks = tokio::task::JoinSet::new();
     for ip in ips {
-        let result = match ip {
-            IpAddr::V4(ip) if app.tun => bound_tcp(egress(app)?, ip, port).await,
-            _ => tokio::time::timeout(
-                Duration::from_secs(10),
-                tokio::net::TcpStream::connect(SocketAddr::new(ip, port)),
-            )
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
-        };
-        match result {
-            Ok(stream) => {
+        tasks.spawn(async move {
+            match (ip, tun_egress) {
+                (IpAddr::V4(ip), Some(egress)) => bound_tcp(egress, ip, port).await,
+                _ => tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::net::TcpStream::connect(SocketAddr::new(ip, port)),
+                )
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+            }
+        });
+    }
+    let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(stream)) => {
+                tasks.abort_all();
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
-            Err(error) => last = error,
+            Ok(Err(error)) => last = error,
+            Err(_) => {}
         }
     }
     Err(last)
+}
+
+async fn connect_one(
+    app: &crate::Kernel,
+    ip: IpAddr,
+    port: u16,
+) -> io::Result<tokio::net::TcpStream> {
+    let result = match ip {
+        IpAddr::V4(ip) if app.tun => bound_tcp(egress(app)?, ip, port).await,
+        _ => tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(SocketAddr::new(ip, port)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+    };
+    let stream = result?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 pub async fn udp(app: &crate::Kernel, host: &str, port: u16) -> io::Result<tokio::net::UdpSocket> {
@@ -315,6 +351,25 @@ async fn bound_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connect_all_races_multiple_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = crate::tests::direct_kernel();
+        let ips = [
+            "192.0.2.1".parse().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_all(&app, ips.into_iter(), port),
+        )
+        .await
+        .expect("multi-address connect must not wait for a stalled address")
+        .unwrap();
+        drop(stream);
+    }
 
     #[tokio::test]
     async fn direct_race_skips_unneeded_dns_and_handles_a_stalled_family() {

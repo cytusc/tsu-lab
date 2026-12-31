@@ -178,7 +178,8 @@ async fn dial_vmess(
     // connection; probes and `dialer-proxy` chains keep their own.
     let shared = !internal && !dialer.is_proxy();
     if shared {
-        if let Some(stream) = transport.reuse().await {
+        if let Some(mut stream) = transport.reuse().await {
+            meow_transport::enable_bulk_read(&mut *stream);
             let stream = write_header(stream, &sealed).await?;
             return Ok(relay(stream, &sealed, security, coerced_alter_id));
         }
@@ -248,12 +249,13 @@ async fn send_request(
     } else {
         transport.connect(stream).await
     };
-    let stream = connected.map_err(|e| match e {
+    let mut stream = connected.map_err(|e| match e {
         // Io/RelayHop chains carry errno + capability classification that
         // dead-marking reads — do not stringify them away (issue #668).
         e @ (MeowError::Io(_) | MeowError::RelayHopFailed { .. }) => e,
         e => MeowError::Proxy(format!("vmess transport: {e}")),
     })?;
+    meow_transport::enable_bulk_read(&mut *stream);
     write_header(stream, sealed).await
 }
 

@@ -177,16 +177,21 @@ impl VlessAdapter {
                     .await
                     .map_err(MeowError::Io)?;
                 let stream = transport.connect(stream).await?;
-                #[cfg(feature = "vless-encryption")]
-                let stream = match &encryption {
-                    Some(encryption) => encryption.handshake(stream).await?,
-                    None => stream,
-                };
                 let flow_str = match flow {
                     #[cfg(feature = "vless-vision")]
                     Some(VlessFlow::XtlsRprxVision) => Some("xtls-rprx-vision"),
                     _ => None,
                 };
+                #[cfg(feature = "vless-encryption")]
+                let mut stream = match &encryption {
+                    Some(encryption) => encryption.handshake(stream).await?,
+                    None => stream,
+                };
+                #[cfg(not(feature = "vless-encryption"))]
+                let mut stream = stream;
+                if flow_str.is_none() {
+                    meow_transport::enable_bulk_read(&mut *stream);
+                }
                 match protocol {
                     Protocol::MuxCool => {
                         // Vision wraps before the header: the first mux
@@ -306,6 +311,7 @@ impl VlessAdapter {
                 phases.reused = true;
                 let t = Instant::now();
                 let stream = self.encrypt(stream).await?;
+                let stream = self.bulk_read(stream);
                 phases.transport_ms = t.elapsed().as_secs_f64() * 1000.0;
                 return Ok((stream, phases));
             }
@@ -320,7 +326,8 @@ impl VlessAdapter {
         let t = Instant::now();
         let stream = if shared {
             let stream = self.transport.connect_shared(stream).await?;
-            self.encrypt(stream).await?
+            let stream = self.encrypt(stream).await?;
+            self.bulk_read(stream)
         } else {
             self.wrap_stream(stream).await?
         };
@@ -339,6 +346,19 @@ impl VlessAdapter {
         Ok(stream)
     }
 
+    /// Plain TLS streams read one TLS record per poll unless multi-record
+    /// bulk reads are enabled; Vision manages this switch itself once its
+    /// padding phase ends, so only the non-Vision path opts in here.
+    fn bulk_read(
+        &self,
+        mut stream: Box<dyn meow_transport::Stream>,
+    ) -> Box<dyn meow_transport::Stream> {
+        if self.flow.is_none() {
+            meow_transport::enable_bulk_read(&mut *stream);
+        }
+        stream
+    }
+
     /// Apply the configured transport chain (TLS → WS → …) and the VLESS
     /// Encryption handshake on top of `stream`.  `stream` must already
     /// terminate at this adapter's server — `dial_tcp` obtains it from
@@ -348,7 +368,8 @@ impl VlessAdapter {
         stream: Box<dyn meow_transport::Stream>,
     ) -> Result<Box<dyn meow_transport::Stream>> {
         let stream = self.transport.connect(stream).await?;
-        self.encrypt(stream).await
+        let stream = self.encrypt(stream).await?;
+        Ok(self.bulk_read(stream))
     }
 
     async fn handshake_tcp(

@@ -14,6 +14,7 @@ toml_edit = "0.25"
 url = "2"
 percent-encoding = "2"
 base64 = "0.22"
+bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","stream"] }
 meow-config = { version = "=0.33.3", default-features = false, features = ["anytls", "hysteria2", "mux", "ss", "trojan", "vless", "vless-vision", "vmess"] }
 meow-common = "=0.33.3"

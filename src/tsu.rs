@@ -203,12 +203,14 @@ pub struct DatagramSender {
     out: tokio::sync::mpsc::Sender<Vec<u8>>,
 }
 impl DatagramSender {
-    pub async fn send(&self, data: &[u8]) -> io::Result<()> {
+    /// Takes ownership of an already-allocated datagram to avoid copying it
+    /// again on the hot UDP forwarding path.
+    pub async fn send_owned(&self, data: Vec<u8>) -> io::Result<()> {
         if data.len() > MAX_DATAGRAM {
             return Ok(());
         }
         self.out
-            .send(data.to_vec())
+            .send(data)
             .await
             .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "datagram flow closed"))
     }

@@ -65,6 +65,7 @@ struct Kernel {
     connections: std::sync::Mutex<std::collections::HashMap<SocketAddr, (Arc<Node>, Connection)>>,
     total_connections: AtomicU64,
     refreshing: tokio::sync::Mutex<()>,
+    probe_refresh: tokio::sync::Mutex<()>,
     state: RwLock<State>,
     up: AtomicU64,
     down: AtomicU64,
@@ -156,7 +157,7 @@ impl Kernel {
             .insert(name.to_owned(), ms.max(1));
     }
     async fn route(&self, host: &str, _port: u16) -> RouteDecision {
-        let Some(policy) = self.policy.clone() else {
+        let Some(policy) = self.policy.as_ref() else {
             return match self.state.read().await.current() {
                 Some(node) => RouteDecision::Node {
                     node,
@@ -171,7 +172,7 @@ impl Kernel {
             policy::Way::Block => RouteDecision::Block,
             policy::Way::Proxy => match self.state.read().await.current() {
                 Some(node) => RouteDecision::Node {
-                    host: resolve_tunnel(&policy, &node, host).await,
+                    host: resolve_tunnel(policy, &node, host).await,
                     node,
                     lane: None,
                 },
@@ -184,7 +185,7 @@ impl Kernel {
                 };
                 match node {
                     Some(node) => RouteDecision::Node {
-                        host: resolve_tunnel(&policy, &node, host).await,
+                        host: resolve_tunnel(policy, &node, host).await,
                         node,
                         lane: Some(lane),
                     },
@@ -197,6 +198,13 @@ impl Kernel {
 
 async fn resolve_tunnel(policy: &policy::Policy, node: &Arc<Node>, host: &str) -> String {
     if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_owned();
+    }
+    if node.remote_dns() {
+        // Native protocols resolve on the proxy server (mihomo/sing-box
+        // behavior). Local tunnel DNS would add a blocking DNS round trip
+        // through the node before every new domain; names_auto already
+        // records domestic answers for the names view.
         return host.to_owned();
     }
     match policy.resolve_tunnel(node, host).await {
@@ -522,6 +530,7 @@ async fn launch() -> Result<()> {
         connections: Default::default(),
         total_connections: 0.into(),
         refreshing: Default::default(),
+        probe_refresh: Default::default(),
         state: RwLock::new(state),
         listen,
         control,

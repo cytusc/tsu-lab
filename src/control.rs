@@ -274,6 +274,9 @@ fn probe_address(
 const TEST_HOST: &str = "www.gstatic.com";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const NODES_CONCURRENCY: usize = 1024;
+// Active and lane exits are re-probed with low concurrency so bulk node
+// refreshes cannot inflate the latency reported by /status.
+const PRIORITY_PROBE_CONCURRENCY: usize = 16;
 // TSUI gives up on /nodes after 10 seconds.
 const NODES_BUDGET: Duration = Duration::from_secs(8);
 
@@ -282,6 +285,7 @@ async fn url_test(n: &Node) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
     static TLS: std::sync::OnceLock<Result<TlsLayer>> = std::sync::OnceLock::new();
+    static REQUEST: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let tls = TLS
         .get_or_init(|| {
             let mut config = TlsConfig::new(TEST_HOST);
@@ -295,11 +299,14 @@ async fn url_test(n: &Node) -> Result<()> {
         .connect_typed(stream)
         .await
         .map_err(|_| "URLTest TLS handshake failed")?;
-    let request = format!(
-        "GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
-    );
+    let request = REQUEST.get_or_init(|| {
+        format!(
+            "GET /generate_204 HTTP/1.1\r\nHost: {TEST_HOST}\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
+        )
+        .into_bytes()
+    });
     stream
-        .write_all(request.as_bytes())
+        .write_all(request)
         .await
         .map_err(|_| "URLTest request failed")?;
     stream.flush().await.map_err(|_| "URLTest request failed")?;
@@ -335,10 +342,16 @@ async fn check_204(stream: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
 }
 
 async fn measure(app: &Kernel, n: &Node, mode: Probe) -> Value {
-    measure_with_timeout(app, n, mode, PROBE_TIMEOUT).await
+    measure_with_timeout(app, n, mode, PROBE_TIMEOUT, true).await
 }
 
-async fn measure_with_timeout(app: &Kernel, n: &Node, mode: Probe, limit: Duration) -> Value {
+async fn measure_with_timeout(
+    app: &Kernel,
+    n: &Node,
+    mode: Probe,
+    limit: Duration,
+    record: bool,
+) -> Value {
     let start = std::time::Instant::now();
     let url = matches!(mode, Probe::Default);
     let use_protocol = matches!(mode, Probe::Protocol);
@@ -418,7 +431,7 @@ async fn measure_with_timeout(app: &Kernel, n: &Node, mode: Probe, limit: Durati
     };
     let elapsed = start.elapsed();
     let ok = result.is_ok();
-    if ok && !dns {
+    if ok && !dns && record {
         app.note_rtt(&n.name, elapsed.as_millis().max(1) as u64);
     }
     let method = if dns {
@@ -498,7 +511,25 @@ async fn list(Shared(a): Shared<App>) -> Json<Value> {
 }
 
 async fn list_nodes(a: &App, concurrency: usize, budget: Duration) -> Value {
-    let nodes = a.state.read().await.nodes.clone();
+    let (nodes, priority) = {
+        let state = a.state.read().await;
+        let mut names = std::collections::HashSet::new();
+        names.insert(state.active.clone());
+        if let Some(policy) = a.policy.as_ref() {
+            for lane in policy.lanes().keys() {
+                if let Some(exit) = a.lane_exit(lane) {
+                    names.insert(exit);
+                }
+            }
+        }
+        let priority = state
+            .nodes
+            .iter()
+            .filter(|node| names.contains(&node.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        (state.nodes.clone(), priority)
+    };
     let deadline = tokio::time::Instant::now() + budget;
     let mut tasks = tokio::task::JoinSet::new();
     let mut out = vec![Value::Null; nodes.len()];
@@ -518,7 +549,9 @@ async fn list_nodes(a: &App, concurrency: usize, budget: Duration) -> Value {
             } else {
                 Duration::ZERO
             };
-            let mut item = measure_with_timeout(&app, &n, Probe::Default, limit).await;
+            // Bulk results are for display only; only dedicated probes may
+            // overwrite the latency exposed by /status.
+            let mut item = measure_with_timeout(&app, &n, Probe::Default, limit, false).await;
             item["server"] = json!(n.server);
             // The legacy node list consumes integer milliseconds.
             if let Some(us) = item["rtt_us"].as_u64() {
@@ -534,6 +567,28 @@ async fn list_nodes(a: &App, concurrency: usize, budget: Duration) -> Value {
         if let Ok((i, v)) = joined {
             out[i] = v;
         }
+    }
+    if !priority.is_empty() {
+        let app = a.clone();
+        tokio::spawn(async move {
+            let Ok(_guard) = app.probe_refresh.try_lock() else {
+                return;
+            };
+            let permits = Arc::new(tokio::sync::Semaphore::new(PRIORITY_PROBE_CONCURRENCY));
+            let mut tasks = tokio::task::JoinSet::new();
+            for node in priority {
+                let permits = permits.clone();
+                let app = app.clone();
+                tasks.spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        return;
+                    };
+                    let _ = measure_with_timeout(&app, &node, Probe::Default, PROBE_TIMEOUT, true)
+                        .await;
+                });
+            }
+            while tasks.join_next().await.is_some() {}
+        });
     }
     Value::Array(out)
 }
@@ -844,6 +899,7 @@ mod tests {
             connections: Default::default(),
             total_connections: 0.into(),
             refreshing: Default::default(),
+            probe_refresh: Default::default(),
             state: RwLock::new(state),
             up: 0.into(),
             down: 0.into(),
@@ -990,12 +1046,78 @@ mod tests {
     async fn zero_budget_probe_reports_timeout_without_connecting() {
         let app = crate::tests::direct_kernel();
         let nodes = nodes::parse(&["socks5://127.0.0.1:1#fixture".to_owned()]).unwrap();
-        let item = measure_with_timeout(&app, &nodes[0], Probe::Default, Duration::ZERO).await;
+        let item =
+            measure_with_timeout(&app, &nodes[0], Probe::Default, Duration::ZERO, true).await;
         assert_eq!(item["method"], "URLTest");
         assert_eq!(item["ok"], false);
         assert_eq!(item["timeout"], true);
         assert_eq!(item["error"], "probe timeout");
         assert!(item["rtt_ms"].is_null());
+    }
+
+    #[tokio::test]
+    async fn probe_recording_is_opt_in_for_bulk_node_lists() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((peer, _)) = listener.accept().await {
+                drop(peer);
+            }
+        });
+        let nodes = nodes::parse(&[format!("socks5://{addr}#fixture")]).unwrap();
+        let app = crate::tests::direct_kernel();
+        let tcp = measure_with_timeout(&app, &nodes[0], Probe::Tcp, PROBE_TIMEOUT, false).await;
+        assert_eq!(tcp["ok"], true);
+        assert!(app.probe_rtt.lock().unwrap().is_empty());
+        let tcp = measure_with_timeout(&app, &nodes[0], Probe::Tcp, PROBE_TIMEOUT, true).await;
+        assert_eq!(tcp["ok"], true);
+        assert!(app.probe_rtt.lock().unwrap().contains_key("fixture"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn node_list_preserves_probe_rtt_and_order_when_active_is_last() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                held.push(peer);
+            }
+        });
+        let entries = [
+            format!("socks5://{addr}#slow-a"),
+            format!("socks5://{addr}#slow-b"),
+        ];
+        let mut kernel = crate::tests::direct_kernel();
+        kernel.state = RwLock::new(State::new(
+            nodes::parse(&entries).unwrap(),
+            "slow-b".into(),
+            String::new(),
+        ));
+        let app = Arc::new(kernel);
+        app.note_rtt("slow-a", 111);
+        app.note_rtt("slow-b", 222);
+        let started = std::time::Instant::now();
+        let result = list_nodes(&app, 2, Duration::from_millis(150)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let items = result.as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["slow-a", "slow-b"]
+        );
+        for item in items {
+            assert_eq!(item["ok"], false);
+            assert_eq!(item["timeout"], true);
+            assert_eq!(item["rtt_ms"], 0);
+        }
+        let rtt = app.probe_rtt.lock().unwrap();
+        assert_eq!(rtt.get("slow-a"), Some(&111));
+        assert_eq!(rtt.get("slow-b"), Some(&222));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1115,6 +1237,7 @@ mod tests {
             connections: Default::default(),
             total_connections: 0.into(),
             refreshing: Default::default(),
+            probe_refresh: Default::default(),
             state: RwLock::new(State::new(original, active, String::new())),
             up: 0.into(),
             down: 0.into(),

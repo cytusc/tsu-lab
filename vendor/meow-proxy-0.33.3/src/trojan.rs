@@ -273,6 +273,7 @@ async fn transport_header_over(
     mode: TrojanTransportMode,
 ) -> Result<Box<dyn TransportStream>> {
     let mut stream = transport.connect(stream).await?;
+    meow_transport::enable_bulk_read(&mut *stream);
     stream.write_all(header).await.map_err(MeowError::Io)?;
     if mode == TrojanTransportMode::WebSocket {
         stream.flush().await.map_err(MeowError::Io)?;

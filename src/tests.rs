@@ -46,6 +46,7 @@ pub(crate) fn direct_kernel() -> crate::Kernel {
         connections: Default::default(),
         total_connections: 0.into(),
         refreshing: Default::default(),
+        probe_refresh: Default::default(),
         state: tokio::sync::RwLock::new(crate::State::new(vec![], String::new(), String::new())),
         up: 0.into(),
         down: 0.into(),
