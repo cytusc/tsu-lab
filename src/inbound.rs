@@ -1,4 +1,4 @@
-use crate::{App, nodes::Stream};
+use crate::{App, Connection, nodes::Stream};
 use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
@@ -129,8 +129,8 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
     let mut read = BufReader::with_capacity(1024, read);
     let (host, port, command) =
         tokio::time::timeout(Duration::from_secs(8), request(&mut read, &mut write)).await??;
-    let node = app.state.read().await.current();
     if command == Command::Associate {
+        let node = app.state.read().await.current();
         let router = if app.policy.is_some() {
             crate::udp::UdpRouter::App(app.clone())
         } else if let Some(proxy) = node.as_ref().and_then(|n| n.udp()) {
@@ -151,7 +151,6 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         .await;
     }
     let http = command == Command::Http;
-    let original_host = host.clone();
     let mut lane: Option<String> = None;
     let opened: std::result::Result<(Stream, Option<Arc<crate::nodes::Node>>), String> =
         match app.route(&host, port).await {
@@ -207,12 +206,21 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         format!("{host}:{port}")
     };
     if let Some(node) = &node {
-        let domain = if original_host.parse::<std::net::IpAddr>().is_ok() {
+        let domain = if host.parse::<std::net::IpAddr>().is_ok() {
             None
         } else {
-            Some(original_host)
+            Some(host.clone())
         };
-        let entry = serde_json::json!({"proto":"tcp","local":local,"remote":target,"domain":domain,"app":"","pid":null,"exit":node.name,"lane":lane});
+        let entry = Connection {
+            proto: "tcp",
+            local,
+            remote: target,
+            domain,
+            app: "",
+            pid: None,
+            exit: node.name.clone(),
+            lane,
+        };
         let mut connections = app.connections.lock().unwrap();
         connections.insert(local, (node.clone(), entry));
         app.total_connections.fetch_add(1, Ordering::Relaxed);

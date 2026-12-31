@@ -47,11 +47,22 @@ impl RuntimeLog {
     }
 }
 
+#[derive(Clone, serde::Serialize)]
+struct Connection {
+    proto: &'static str,
+    local: SocketAddr,
+    remote: String,
+    domain: Option<String>,
+    app: &'static str,
+    pid: Option<u32>,
+    exit: String,
+    lane: Option<String>,
+}
+
 struct Kernel {
     policy: Option<Arc<policy::Policy>>,
     egress: std::sync::RwLock<Option<direct::Egress>>,
-    connections:
-        std::sync::Mutex<std::collections::HashMap<SocketAddr, (Arc<Node>, serde_json::Value)>>,
+    connections: std::sync::Mutex<std::collections::HashMap<SocketAddr, (Arc<Node>, Connection)>>,
     total_connections: AtomicU64,
     refreshing: tokio::sync::Mutex<()>,
     state: RwLock<State>,
@@ -68,34 +79,62 @@ struct Kernel {
 }
 struct State {
     nodes: Vec<Arc<Node>>,
+    index: std::collections::HashMap<String, usize>,
     active: String,
     subscription: String,
     updated: String,
     refresh_result: Option<&'static str>,
 }
 impl State {
+    fn new(nodes: Vec<Arc<Node>>, active: String, subscription: String) -> Self {
+        let mut state = Self {
+            nodes: Vec::new(),
+            index: std::collections::HashMap::new(),
+            active,
+            subscription,
+            updated: String::new(),
+            refresh_result: None,
+        };
+        state.set_nodes(nodes);
+        state
+    }
+    fn set_nodes(&mut self, nodes: Vec<Arc<Node>>) {
+        self.nodes = nodes;
+        self.index.clear();
+        self.index.reserve(self.nodes.len());
+        for (i, node) in self.nodes.iter().enumerate() {
+            self.index.insert(node.name.clone(), i);
+        }
+    }
+    fn take_nodes(&mut self) -> Vec<Arc<Node>> {
+        self.index.clear();
+        std::mem::take(&mut self.nodes)
+    }
+    fn node(&self, name: &str) -> Option<Arc<Node>> {
+        self.index
+            .get(name)
+            .and_then(|&i| self.nodes.get(i))
+            .cloned()
+    }
+    fn has_node(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
     fn current(&self) -> Option<Arc<Node>> {
-        self.nodes.iter().find(|n| n.name == self.active).cloned()
+        self.node(&self.active)
     }
 }
 impl Kernel {
-    fn effective_lanes(&self) -> std::collections::BTreeMap<String, String> {
-        let mut lanes: std::collections::BTreeMap<String, String> = self
-            .policy
-            .as_ref()
-            .map(|p| {
-                p.lanes()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (lane, exit) in self.lane_overrides.read().unwrap().iter() {
-            if let Some(slot) = lanes.get_mut(lane) {
-                *slot = exit.clone();
-            }
-        }
-        lanes
+    fn lane_exit(&self, lane: &str) -> Option<String> {
+        let policy = self.policy.as_ref()?;
+        let configured = policy.lanes().get(lane)?;
+        Some(
+            self.lane_overrides
+                .read()
+                .unwrap()
+                .get(lane)
+                .cloned()
+                .unwrap_or_else(|| configured.clone()),
+        )
     }
     fn log(&self, text: impl Into<String>) {
         self.logs.lock().unwrap().push(text.into());
@@ -116,13 +155,9 @@ impl Kernel {
             .unwrap()
             .insert(name.to_owned(), ms.max(1));
     }
-    fn rtt_ms(&self, name: &str) -> Option<u64> {
-        self.probe_rtt.lock().unwrap().get(name).copied()
-    }
     async fn route(&self, host: &str, _port: u16) -> RouteDecision {
-        let active = self.state.read().await.current();
         let Some(policy) = self.policy.clone() else {
-            return match active {
+            return match self.state.read().await.current() {
                 Some(node) => RouteDecision::Node {
                     node,
                     host: host.to_owned(),
@@ -131,11 +166,10 @@ impl Kernel {
                 None => RouteDecision::Block,
             };
         };
-        let (way, _) = policy.decide_detail(host, true).await;
-        match way {
+        match policy.decide_way(host, true).await {
             policy::Way::Direct => RouteDecision::Direct,
             policy::Way::Block => RouteDecision::Block,
-            policy::Way::Proxy => match active {
+            policy::Way::Proxy => match self.state.read().await.current() {
                 Some(node) => RouteDecision::Node {
                     host: resolve_tunnel(&policy, &node, host).await,
                     node,
@@ -144,12 +178,10 @@ impl Kernel {
                 None => RouteDecision::Block,
             },
             policy::Way::Lane(lane) => {
-                let exit = self.effective_lanes().get(&lane).cloned();
-                let state = self.state.read().await;
-                let node = exit
-                    .as_deref()
-                    .and_then(|name| state.nodes.iter().find(|n| n.name == name).cloned());
-                drop(state);
+                let node = match self.lane_exit(&lane) {
+                    Some(exit) => self.state.read().await.node(&exit),
+                    None => None,
+                };
                 match node {
                     Some(node) => RouteDecision::Node {
                         host: resolve_tunnel(&policy, &node, host).await,
@@ -226,13 +258,11 @@ async fn launch() -> Result<()> {
         match arg.to_str() {
             Some("--inspect-nodes" | "--split-mihomo") => return nodes::inspect(),
             Some("-version" | "--version") => {
-                println!("tsu-lab {} (Rust)", env!("CARGO_PKG_VERSION"));
+                print_version();
                 return Ok(());
             }
             Some("-h" | "--help") => {
-                println!(
-                    "Usage: tsu-lab [--config FILE] [--check]\n       tsu-lab --version\n\n-h, --help             Show this help\n-config, --config FILE  Configuration path relative to the working directory\n                        (default: yamabiko.toml)\n-version, --version    Show the client version\n--check                Check local configuration offline; subscription nodes\n                        and their active name are checked at startup"
-                );
+                print_help();
                 return Ok(());
             }
             Some("-config" | "--config") => path = args.next().ok_or("missing path")?.into(),
@@ -372,13 +402,7 @@ async fn launch() -> Result<()> {
     } else {
         active.to_owned()
     };
-    let mut state = State {
-        nodes,
-        active,
-        subscription,
-        updated: String::new(),
-        refresh_result: None,
-    };
+    let mut state = State::new(nodes, active, subscription);
     if state.current().is_none() {
         return Err("unknown active node");
     }
@@ -425,7 +449,7 @@ async fn launch() -> Result<()> {
                 .await
                 .map_err(|_| "policy load failed")?
         };
-        let pin = nodes::pin_nodes(std::mem::take(&mut state.nodes), |node| {
+        let pin = nodes::pin_nodes(state.take_nodes(), |node| {
             !managed || node.name == active || lanes.iter().any(|name| name == &node.name)
         });
         let environment = async {
@@ -447,7 +471,7 @@ async fn launch() -> Result<()> {
     };
     let policy = Arc::new(policy_result?);
     if let Some(pinned) = pin_result {
-        state.nodes = pinned?;
+        state.set_nodes(pinned?);
     }
     if !check
         && !preflight
@@ -652,9 +676,68 @@ async fn launch() -> Result<()> {
     }
     result.and(cleanup)
 }
-#[tokio::main]
-async fn main() {
-    if let Err(msg) = launch().await {
+fn print_version() {
+    println!("tsu-lab {} (Rust)", env!("CARGO_PKG_VERSION"));
+}
+
+fn print_help() {
+    println!(
+        "Usage: tsu-lab [--config FILE] [--check]\n       tsu-lab --version\n\n-h, --help             Show this help\n-config, --config FILE  Configuration path relative to the working directory\n                        (default: yamabiko.toml)\n-version, --version    Show the client version\n--check                Check local configuration offline; subscription nodes\n                        and their active name are checked at startup"
+    );
+}
+
+/// CLI-only commands do not need a Tokio runtime or any thread pool.
+fn fast_cli() -> Option<Result<()>> {
+    match std::env::args_os().nth(1)?.to_str()? {
+        "--inspect-nodes" | "--split-mihomo" => Some(nodes::inspect()),
+        "-version" | "--version" => {
+            print_version();
+            Some(Ok(()))
+        }
+        "-h" | "--help" => {
+            print_help();
+            Some(Ok(()))
+        }
+        _ => None,
+    }
+}
+
+fn wants_check() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-config" | "--config") => {
+                args.next();
+            }
+            Some("--check") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn main() {
+    if let Some(result) = fast_cli() {
+        if let Err(msg) = result {
+            eprintln!("tsu-lab: {msg}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    let result = if wants_check() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(launch())
+    } else {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(launch())
+    };
+    if let Err(msg) = result {
         eprintln!("tsu-lab: {msg}");
         std::process::exit(1)
     }

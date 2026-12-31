@@ -3,9 +3,11 @@
 //! hands us the domain from its virtual DNS), and direct/blocked/domain
 //! traffic is decided before any outbound is opened.
 use crate::nodes::Node;
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -81,19 +83,71 @@ struct Match {
 }
 
 #[derive(Default)]
+struct Keywords {
+    all: Vec<(String, Match)>,
+    by_first: HashMap<u8, Vec<usize>>,
+}
+
+impl Keywords {
+    fn push(&mut self, word: String, matched: Match) {
+        let index = self.all.len();
+        if let Some(&first) = word.as_bytes().first() {
+            self.by_first.entry(first).or_default().push(index);
+        }
+        self.all.push((word, matched));
+    }
+
+    fn find(&self, name: &str) -> Option<&Match> {
+        let mut best = None;
+        let mut seen = [0u64; 4];
+        for &byte in name.as_bytes() {
+            let mask = 1u64 << (byte & 63);
+            let slot = &mut seen[(byte >> 6) as usize];
+            if *slot & mask != 0 {
+                continue;
+            }
+            *slot |= mask;
+            let Some(indices) = self.by_first.get(&byte) else {
+                continue;
+            };
+            for &index in indices {
+                if best.is_some_and(|best| index >= best) {
+                    break;
+                }
+                if name.contains(self.all[index].0.as_str()) {
+                    best = Some(index);
+                }
+            }
+        }
+        best.map(|index| &self.all[index].1)
+    }
+}
+
+#[derive(Default)]
 struct Rules {
     exact: HashMap<String, Match>,
     suffix: HashMap<String, Match>,
     listed: HashMap<String, Match>,
-    keywords: Vec<(String, Match)>,
+    keywords: Keywords,
     nets: Vec<(u32, u32, Match)>,
 }
 
 fn clean_name(s: &str) -> String {
-    let s = s.trim().to_ascii_lowercase();
-    let s = s.strip_prefix('*').unwrap_or(&s);
+    let s = s.trim();
+    let s = s.strip_prefix('*').unwrap_or(s);
     let s = s.strip_prefix('+').unwrap_or(s);
-    s.trim_matches('.').to_owned()
+    let s = s.trim_matches('.');
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
 }
 
 pub(crate) fn valid_name(s: &str) -> bool {
@@ -131,41 +185,43 @@ enum ListEntry {
 }
 
 fn list_entry(line: &str) -> Option<ListEntry> {
-    let lower = line.to_ascii_lowercase();
-    if let Some(v) = lower.strip_prefix("domain-suffix,") {
+    let line = line.trim();
+    if let Some(v) = strip_prefix_ci(line, "domain-suffix,") {
         return Some(ListEntry::Name(clean_name(v)));
     }
-    if let Some(v) = lower.strip_prefix("domain-keyword,") {
+    if let Some(v) = strip_prefix_ci(line, "domain-keyword,") {
         let v = v.trim();
         return (!v.is_empty() && !v.contains([' ', '\t']))
-            .then(|| ListEntry::Keyword(v.to_owned()));
+            .then(|| ListEntry::Keyword(v.to_ascii_lowercase()));
     }
-    if let Some(v) = lower
-        .strip_prefix("domain,")
-        .or_else(|| lower.strip_prefix("full,"))
-    {
+    if let Some(v) = strip_prefix_ci(line, "domain,").or_else(|| strip_prefix_ci(line, "full,")) {
         return Some(ListEntry::Name(clean_name(v)));
     }
-    if let Some(v) = lower.strip_prefix("ip-cidr,") {
+    if let Some(v) = strip_prefix_ci(line, "ip-cidr,") {
         let v = v.split(',').next().unwrap_or_default();
         return cidr_range(v).map(ListEntry::Net);
     }
-    if lower.starts_with("ip-cidr6,")
-        || lower.starts_with("process-")
-        || lower.starts_with("url-")
-        || lower.starts_with("user-agent,")
-        || lower.starts_with("domain-regex,")
-        || lower.starts_with("src-")
-        || lower.starts_with("dest-")
-        || lower.starts_with("rule-set,")
-        || lower.starts_with("ip-asn,")
-        || lower.starts_with("protocol,")
-        || lower.starts_with("network,")
+    const SKIPPED: [&str; 11] = [
+        "ip-cidr6,",
+        "process-",
+        "url-",
+        "user-agent,",
+        "domain-regex,",
+        "src-",
+        "dest-",
+        "rule-set,",
+        "ip-asn,",
+        "protocol,",
+        "network,",
+    ];
+    if SKIPPED
+        .iter()
+        .any(|prefix| strip_prefix_ci(line, prefix).is_some())
     {
         return None;
     }
-    if let Some(range) = cidr_range(&lower)
-        && (lower.contains('/') || lower.parse::<Ipv4Addr>().is_ok())
+    if let Some(range) = cidr_range(line)
+        && (line.contains('/') || line.parse::<Ipv4Addr>().is_ok())
     {
         return Some(ListEntry::Net(range));
     }
@@ -256,7 +312,7 @@ impl Rules {
                 if word.is_empty() || word.contains([' ', '\t']) {
                     return Err("invalid rule keyword");
                 }
-                self.keywords.push((word, matched));
+                self.keywords.push(word, matched);
             }
             "list" => {
                 let path = list_path(value, dir)?;
@@ -288,7 +344,7 @@ impl Rules {
                                 self.listed.insert(name, item);
                             }
                         }
-                        Some(ListEntry::Keyword(word)) => self.keywords.push((word, item)),
+                        Some(ListEntry::Keyword(word)) => self.keywords.push(word, item),
                         Some(ListEntry::Net(range)) => self.nets.push((range.0, range.1, item)),
                         None => continue,
                     }
@@ -300,11 +356,17 @@ impl Rules {
     }
 
     fn lookup_name(&self, name: &str) -> Option<&Match> {
-        let name = name.trim().trim_matches('.').to_ascii_lowercase();
-        if let Some(matched) = self.exact.get(&name) {
+        let name = name.trim().trim_matches('.');
+        let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        };
+        let name = name.as_ref();
+        if let Some(matched) = self.exact.get(name) {
             return Some(matched);
         }
-        let mut rest = name.as_str();
+        let mut rest = name;
         loop {
             if let Some(matched) = self.suffix.get(rest).or_else(|| self.listed.get(rest)) {
                 return Some(matched);
@@ -314,7 +376,7 @@ impl Rules {
                 None => break,
             }
         }
-        if let Some((_, matched)) = self.keywords.iter().find(|(word, _)| name.contains(word)) {
+        if let Some(matched) = self.keywords.find(name) {
             return Some(matched);
         }
         None
@@ -453,31 +515,67 @@ type DnsAnswer = Option<Vec<IpAddr>>;
 type DnsEntry = Arc<tokio::sync::OnceCell<(Instant, DnsAnswer)>>;
 
 #[derive(Default)]
+struct DnsEntries {
+    total: usize,
+    // Grouping by host makes status/name bookkeeping proportional to the
+    // exits that cached a name instead of scanning the whole DNS cache.
+    hosts: HashMap<String, HashMap<Option<[u8; 32]>, DnsEntry>>,
+}
+
+#[derive(Default)]
 struct DnsCache {
-    entries: Mutex<HashMap<(Option<[u8; 32]>, String), DnsEntry>>,
+    entries: Mutex<DnsEntries>,
 }
 
 impl DnsCache {
+    fn host_key(host: &str) -> Cow<'_, str> {
+        if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        }
+    }
+
     async fn lookup(
         &self,
         exit: Option<[u8; 32]>,
         host: &str,
         query: impl Future<Output = DnsAnswer>,
     ) -> DnsAnswer {
-        let key = (exit, host.to_ascii_lowercase());
+        let host_key = Self::host_key(host);
         let cell = {
-            let mut entries = self.entries.lock().unwrap();
-            if entries.len() >= 4096 && !entries.contains_key(&key) {
-                entries.retain(|_, cell| cell.get().is_none() && Arc::strong_count(cell) > 1);
+            let mut store = self.entries.lock().unwrap();
+            let known = store
+                .hosts
+                .get(host_key.as_ref())
+                .is_some_and(|exits| exits.contains_key(&exit));
+            if store.total >= 4096 && !known {
+                store.hosts.retain(|_, exits| {
+                    exits.retain(|_, cell| cell.get().is_none() && Arc::strong_count(cell) > 1);
+                    !exits.is_empty()
+                });
+                store.total = store.hosts.values().map(HashMap::len).sum();
             }
-            let cell = entries.entry(key).or_default();
-            if let Some((at, answer)) = cell.get() {
-                let ttl = Duration::from_secs(if answer.is_some() { 300 } else { 15 });
-                if at.elapsed() >= ttl {
-                    *cell = Default::default();
+            let mut inserted = false;
+            let cell = {
+                let exits = store.hosts.entry(host_key.into_owned()).or_default();
+                let existed = exits.contains_key(&exit);
+                let cell = exits.entry(exit).or_default();
+                if !existed {
+                    inserted = true;
                 }
+                if let Some((at, answer)) = cell.get() {
+                    let ttl = Duration::from_secs(if answer.is_some() { 300 } else { 15 });
+                    if at.elapsed() >= ttl {
+                        *cell = Default::default();
+                    }
+                }
+                cell.clone()
+            };
+            if inserted {
+                store.total += 1;
             }
-            cell.clone()
+            cell
         };
         // Only the initializer dials. Cancellation lets another waiter take over.
         let (_, answer) = cell
@@ -487,6 +585,29 @@ impl DnsCache {
             })
             .await;
         answer.clone()
+    }
+
+    fn extend_addrs(&self, host: &str, out: &mut Vec<String>) {
+        let key = Self::host_key(host);
+        let store = self.entries.lock().unwrap();
+        let Some(exits) = store.hosts.get(key.as_ref()) else {
+            return;
+        };
+        for cell in exits.values() {
+            if let Some((_, Some(ips))) = cell.get() {
+                for ip in ips {
+                    let text = ip.to_string();
+                    if !out.contains(&text) {
+                        out.push(text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.lock().unwrap().hosts.is_empty()
     }
 }
 
@@ -507,6 +628,15 @@ struct Counters {
     direct: u64,
     domestic: u64,
     block: u64,
+}
+
+#[derive(Serialize)]
+pub struct NamesStats {
+    questions: u64,
+    proxy: u64,
+    direct: u64,
+    domestic: u64,
+    blocked: u64,
 }
 
 pub struct Policy {
@@ -681,34 +811,37 @@ impl Policy {
         drop(decisions);
         let mut cached = Vec::new();
         for cache in [&self.cache, &self.direct_v6] {
-            let entries = cache.entries.lock().unwrap();
-            cached.extend(entries.iter().filter_map(|((exit, host), cell)| {
-                let (at, answer) = cell.get()?;
-                let ips = answer.as_ref()?;
-                if seen.contains(&host.to_ascii_lowercase()) {
-                    return None;
+            let store = cache.entries.lock().unwrap();
+            for (host, exits) in &store.hosts {
+                for (&exit, cell) in exits {
+                    let Some((at, Some(ips))) = cell.get() else {
+                        continue;
+                    };
+                    if seen.contains(host.as_str()) {
+                        continue;
+                    }
+                    seen.insert(host.clone());
+                    let kind = if ips.first().is_some_and(IpAddr::is_ipv6) {
+                        "AAAA"
+                    } else {
+                        "A"
+                    };
+                    let by = if exit.is_some() {
+                        "隧道 DNS"
+                    } else {
+                        "本地 DNS"
+                    };
+                    let now = SystemTime::now();
+                    let at_text = iso_time(now.checked_sub(at.elapsed()).unwrap_or(now));
+                    cached.push((
+                        *at,
+                        json!({
+                            "type": kind, "name": host, "verdict": "dns", "by": by,
+                            "addrs": ips, "at": at_text, "count": 1,
+                        }),
+                    ));
                 }
-                seen.insert(host.to_ascii_lowercase());
-                let kind = if ips.first().is_some_and(IpAddr::is_ipv6) {
-                    "AAAA"
-                } else {
-                    "A"
-                };
-                let by = if exit.is_some() {
-                    "隧道 DNS"
-                } else {
-                    "本地 DNS"
-                };
-                let now = SystemTime::now();
-                let at_text = iso_time(now.checked_sub(at.elapsed()).unwrap_or(now));
-                Some((
-                    *at,
-                    json!({
-                        "type": kind, "name": host, "verdict": "dns", "by": by,
-                        "addrs": ips, "at": at_text, "count": 1,
-                    }),
-                ))
-            }));
+            }
         }
         cached.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
         let mut out = recent;
@@ -717,39 +850,24 @@ impl Policy {
         out
     }
 
-    pub fn names_stats(&self) -> Option<Value> {
+    pub fn names_stats(&self) -> Option<NamesStats> {
         if !self.names_enabled {
             return None;
         }
         let c = self.counters.lock().unwrap();
-        Some(json!({
-            "questions": c.questions,
-            "proxy": c.proxy,
-            "direct": c.direct,
-            "domestic": c.domestic,
-            "blocked": c.block,
-        }))
+        Some(NamesStats {
+            questions: c.questions,
+            proxy: c.proxy,
+            direct: c.direct,
+            domestic: c.domestic,
+            blocked: c.block,
+        })
     }
 
     fn cached_addrs(&self, host: &str) -> Vec<String> {
-        let host = host.to_ascii_lowercase();
         let mut out: Vec<String> = Vec::new();
-        for cache in [&self.cache, &self.direct_v6] {
-            let entries = cache.entries.lock().unwrap();
-            for ((_, name), cell) in entries.iter() {
-                if name.to_ascii_lowercase() != host {
-                    continue;
-                }
-                if let Some((_, Some(ips))) = cell.get() {
-                    for ip in ips {
-                        let text = ip.to_string();
-                        if !out.contains(&text) {
-                            out.push(text);
-                        }
-                    }
-                }
-            }
-        }
+        self.cache.extend_addrs(host, &mut out);
+        self.direct_v6.extend_addrs(host, &mut out);
         out
     }
 
@@ -785,7 +903,7 @@ impl Policy {
             && front.name.eq_ignore_ascii_case(host)
             && front.verdict == verdict
             && front.lane == lane
-            && front.by == by
+            && front.by.as_str() == by
             && front
                 .at
                 .elapsed()
@@ -824,34 +942,32 @@ impl Policy {
 
     #[cfg(test)]
     pub async fn decide(&self, host: &str) -> Way {
-        self.decide_detail(host, false).await.0
+        self.decide_parts(host, false).await.0
     }
 
-    /// Returns the route together with the rule (or built-in reason) that
-    /// produced it, so status/names/preview can explain the decision.
-    pub async fn decide_detail(&self, host: &str, record: bool) -> (Way, String) {
+    pub(crate) async fn decide_parts<'a>(&'a self, host: &str, record: bool) -> (Way, &'a str) {
         let host = host.trim().trim_end_matches('.');
         let (way, by) = if let Ok(ip) = host.parse::<IpAddr>() {
             match ip {
                 IpAddr::V6(_) => match self.ipv6.clone().unwrap_or(Way::Proxy) {
-                    Way::Direct => (Way::Direct, "IPv6 直连".to_owned()),
-                    Way::Block => (Way::Block, "IPv6 拦截".to_owned()),
-                    other => (other, "IPv6 默认出口".to_owned()),
+                    Way::Direct => (Way::Direct, "IPv6 直连"),
+                    Way::Block => (Way::Block, "IPv6 拦截"),
+                    other => (other, "IPv6 默认出口"),
                 },
                 IpAddr::V4(ip) => {
                     if let Some(matched) = self.rules.lookup_ip(ip) {
-                        (matched.way.clone(), matched.rule.clone())
+                        (matched.way.clone(), matched.rule.as_str())
                     } else if self.in_direct(ip) {
-                        (Way::Direct, "直连网段".to_owned())
+                        (Way::Direct, "直连网段")
                     } else if self.domestic && is_cn(ip) {
-                        (Way::Direct, "国内直连".to_owned())
+                        (Way::Direct, "国内直连")
                     } else {
-                        (Way::Proxy, "默认出口".to_owned())
+                        (Way::Proxy, "默认出口")
                     }
                 }
             }
         } else if let Some(matched) = self.rules.lookup_name(host) {
-            (matched.way.clone(), matched.rule.clone())
+            (matched.way.clone(), matched.rule.as_str())
         } else if self.domestic
             && self.names_auto
             && let Some(ips) = self.resolve_domestic(host).await
@@ -859,14 +975,20 @@ impl Policy {
                 .iter()
                 .any(|ip| matches!(ip, IpAddr::V4(v4) if is_cn(*v4)))
         {
-            (Way::Direct, "国内直连".to_owned())
+            (Way::Direct, "国内直连")
         } else {
-            (Way::Proxy, "默认出口".to_owned())
+            (Way::Proxy, "默认出口")
         };
         if record {
-            self.record(host, &way, &by);
+            self.record(host, &way, by);
         }
         (way, by)
+    }
+
+    /// Hot-path variant for forwarding: the matched rule text is only needed
+    /// by preview and name history, which `decide_parts` already records.
+    pub(crate) async fn decide_way(&self, host: &str, record: bool) -> Way {
+        self.decide_parts(host, record).await.0
     }
 
     pub async fn resolve_domestic(&self, host: &str) -> DnsAnswer {
@@ -1119,7 +1241,7 @@ mod tests {
         let nodes = crate::nodes::parse(&["socks5://127.0.0.1:1080".to_owned()]).unwrap();
         let host = crate::resolve_tunnel(&policy, &nodes[0], "example.org").await;
         assert_eq!(host, "example.org");
-        assert!(policy.cache.entries.lock().unwrap().is_empty());
+        assert!(policy.cache.is_empty());
     }
 
     #[test]
@@ -1154,6 +1276,39 @@ mod tests {
         );
         assert_eq!(rules.match_name("x.myads.net"), Some(&Way::Block));
         assert_eq!(rules.match_name("other.net"), None);
+    }
+
+    #[test]
+    fn keyword_index_preserves_rule_order_and_list_prefixes() {
+        let lanes = HashMap::new();
+        let mut rules = Rules::default();
+        for line in [
+            "keyword,zzz,block",
+            "keyword,ad,direct",
+            "keyword,ads,proxy",
+        ] {
+            rules.add(line, Path::new("."), &lanes).unwrap();
+        }
+        assert_eq!(
+            rules.match_name("ads.example"),
+            Some(&Way::Direct),
+            "earlier keyword must win over a longer later one"
+        );
+        assert_eq!(rules.match_name("xzzzads.example"), Some(&Way::Block));
+        assert_eq!(rules.match_name("other.example"), None);
+        assert!(matches!(
+            list_entry("DOMAIN-KEYWORD,AdS"),
+            Some(ListEntry::Keyword(word)) if word == "ads"
+        ));
+        assert!(matches!(
+            list_entry("DOMAIN-SUFFIX,Example.COM"),
+            Some(ListEntry::Name(name)) if name == "example.com"
+        ));
+        assert!(matches!(
+            list_entry("IP-CIDR,192.0.2.9/32"),
+            Some(ListEntry::Net((a, b))) if a == b && a == u32::from(Ipv4Addr::new(192, 0, 2, 9))
+        ));
+        assert!(list_entry("DOMAIN-REGEX,ads").is_none());
     }
 
     #[test]

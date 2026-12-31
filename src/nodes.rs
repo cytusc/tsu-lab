@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose as b64};
 use meow_common::{adapter::Proxy, metadata::Metadata};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -581,9 +582,36 @@ fn spec(link: &str, allow_insecure_node_tls: bool) -> Result<Value> {
     Ok(v)
 }
 // Managed entries may also be individual Mihomo proxies wrapped in JSON.
+// Parse those directly: the generic subscription path routes JSON through the
+// YAML parser, which spawns a parser thread per entry.
 fn managed_node(entry: &str) -> Result<Arc<Node>> {
     let mut nodes = if entry.starts_with('{') {
-        parse_subscription(entry, false)?
+        let value: Value = serde_json::from_str(entry).map_err(|_| "invalid proxy JSON")?;
+        let Value::Object(mut root) = value else {
+            return Err("invalid proxy JSON");
+        };
+        let Some(Value::Array(proxies)) = root.remove("proxies") else {
+            return Err("proxy JSON has no proxies");
+        };
+        parse_specs(
+            proxies.into_iter().map(|proxy| {
+                let Value::Object(mut proxy) = proxy else {
+                    return Err("invalid proxy JSON");
+                };
+                match proxy.get("type").and_then(Value::as_str) {
+                    Some(
+                        "ss" | "vless" | "vmess" | "hysteria2" | "trojan" | "anytls" | "socks5",
+                    ) => {}
+                    _ => return Err("unsupported subscription proxy type"),
+                }
+                proxy.remove("skip-cert-verify");
+                if let Some(ws) = proxy.get_mut("ws-opts").and_then(Value::as_object_mut) {
+                    normalize_mihomo_ws(ws)?;
+                }
+                Ok(Value::Object(proxy))
+            }),
+            true,
+        )?
     } else {
         parse(&[entry.to_owned()])?
     };
@@ -597,26 +625,24 @@ pub fn managed(entries: &[String], names: &[String]) -> Result<Vec<Arc<Node>>> {
     if entries.is_empty() || entries.len() > MAX_NODES || entries.len() != names.len() {
         return Err("invalid managed collection");
     }
-    entries
-        .iter()
-        .zip(names)
-        .enumerate()
-        .map(|(i, (entry, name))| {
-            if name.is_empty()
-                || name.len() > 256
-                || name.chars().any(char::is_control)
-                || names[..i].contains(name)
-            {
-                return Err("invalid managed name");
-            }
-            let mut node = managed_node(entry)?;
-            Arc::get_mut(&mut node)
-                .ok_or("shared node")?
-                .name
-                .clone_from(name);
-            Ok(node)
-        })
-        .collect()
+    let mut seen = HashSet::with_capacity(names.len());
+    let mut nodes = Vec::with_capacity(names.len());
+    for (entry, name) in entries.iter().zip(names) {
+        if name.is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || !seen.insert(name.as_str())
+        {
+            return Err("invalid managed name");
+        }
+        let mut node = managed_node(entry)?;
+        Arc::get_mut(&mut node)
+            .ok_or("shared node")?
+            .name
+            .clone_from(name);
+        nodes.push(node);
+    }
+    Ok(nodes)
 }
 
 // Private stdin/stdout pipe. Never print the input or parser errors to diagnostics.
@@ -761,13 +787,15 @@ fn parse_specs(
     specs: impl ExactSizeIterator<Item = Result<Value>>,
     skip_invalid: bool,
 ) -> Result<Vec<Arc<Node>>> {
-    if specs.len() == 0 || specs.len() > MAX_NODES {
+    let count = specs.len();
+    if count == 0 || count > MAX_NODES {
         return Err("invalid node count");
     }
-    let mut nodes = Vec::new();
+    let mut nodes = Vec::with_capacity(count);
+    let mut names = HashSet::with_capacity(count);
     let mut last_err = None;
     for (i, spec) in specs.enumerate() {
-        match spec.and_then(|v| parse_one(v, i, &nodes)) {
+        match spec.and_then(|v| parse_one(v, i, &mut names)) {
             Ok(node) => nodes.push(Arc::new(node)),
             Err(err) if skip_invalid => last_err = Some(err),
             Err(err) => return Err(err),
@@ -779,50 +807,54 @@ fn parse_specs(
     Ok(nodes)
 }
 
-fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
-    let field = |k: &str| v[k].as_str().unwrap_or("").to_owned();
-    let kind = field("type");
-    let host = field("server");
-    let host = host
+fn parse_one(mut v: Value, i: usize, names: &mut HashSet<String>) -> Result<Node> {
+    let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or("");
+    let kind = text("type").to_owned();
+    let raw_server = text("server");
+    let bracketed = raw_server
         .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&host);
-    let ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
-    let password = field("password");
-    let source_name = field("name");
+        .and_then(|s| s.strip_suffix(']'));
+    let host_ref = bracketed.unwrap_or(raw_server);
+    let ipv6 = host_ref.parse::<std::net::Ipv6Addr>().is_ok();
+    let source_name = text("name").to_owned();
     let mut name = source_name.clone();
-    if host.is_empty()
+    if host_ref.is_empty()
         || name.chars().any(char::is_control)
-        || host.chars().any(|c| {
+        || host_ref.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
                 || matches!(c, '[' | ']' | '/' | '\\' | '@' | '?' | '#')
         })
-        || (host.contains(':') && !ipv6)
-        || (v["server"].as_str().is_some_and(|s| s.starts_with('[')) && !ipv6)
+        || (host_ref.contains(':') && !ipv6)
+        || (raw_server.starts_with('[') && !ipv6)
     {
         return Err("invalid name or host");
     }
-    let port = match &v["port"] {
-        Value::String(s) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
+    let port = match v.get("port") {
+        Some(Value::String(s)) if !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()) => {
             s.parse::<u16>().ok()
         }
-        value => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Some(value) => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+        None => None,
     }
     .filter(|n| *n != 0)
     .ok_or("bad port")?;
-    v["server"] = json!(host);
-    v["port"] = json!(port);
-    use sha2::{Digest, Sha256};
+    let host = host_ref.to_owned();
+    if bracketed.is_some() {
+        v["server"] = Value::String(host.clone());
+    }
+    if v.get("port").and_then(Value::as_u64) != Some(port as u64) {
+        v["port"] = json!(port);
+    }
     v.as_object_mut().ok_or("invalid node")?.remove("name");
     let connection_id = Sha256::digest(v.to_string()).into();
     if name.is_empty() {
         name = format!("{kind}-{}", i + 1)
     }
-    if nodes.iter().any(|n| n.name == name) {
+    if names.contains(&name) {
         name = format!("{name} [{kind}-{}]", i + 1)
     }
-    if nodes.iter().any(|n| n.name == name) {
+    if names.contains(&name) {
         return Err("duplicate name");
     }
     let server = if ipv6 {
@@ -832,6 +864,11 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
     };
     let endpoint_spec = host.parse::<std::net::IpAddr>().is_err().then(|| v.clone());
     let engine = if kind == "tsubasa" {
+        let password = v
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         Engine::Tsu(crate::tsu::Client::new(server.clone(), password))
     } else {
         if v.get("udp").is_none() {
@@ -839,7 +876,7 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
         }
         v["name"] = json!(name);
         if kind == "trojan" && crate::trojan::extended(&v) {
-            Engine::Native(crate::trojan::build(&v, &name, host, port)?)
+            Engine::Native(crate::trojan::build(&v, &name, &host, port)?)
         } else {
             let m = serde_json::from_value(v).map_err(|_| "invalid mapping")?;
             Engine::Native(
@@ -858,6 +895,7 @@ fn parse_one(mut v: Value, i: usize, nodes: &[Arc<Node>]) -> Result<Node> {
             )
         }
     };
+    names.insert(name.clone());
     Ok(Node {
         name,
         source_name,

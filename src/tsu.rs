@@ -352,10 +352,13 @@ struct Session {
 }
 impl Session {
     async fn connect(addr: &str, psk: &[u8; 32]) -> io::Result<Self> {
-        let remote = tokio::net::lookup_host(addr)
-            .await?
-            .next()
-            .ok_or_else(invalid)?;
+        let remote = match addr.parse::<std::net::SocketAddr>() {
+            Ok(remote) => remote,
+            Err(_) => tokio::net::lookup_host(addr)
+                .await?
+                .next()
+                .ok_or_else(invalid)?,
+        };
         let socket = UdpSocket::bind(if remote.is_ipv4() {
             "0.0.0.0:0"
         } else {

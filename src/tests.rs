@@ -46,13 +46,7 @@ pub(crate) fn direct_kernel() -> crate::Kernel {
         connections: Default::default(),
         total_connections: 0.into(),
         refreshing: Default::default(),
-        state: tokio::sync::RwLock::new(crate::State {
-            nodes: vec![],
-            active: String::new(),
-            subscription: String::new(),
-            updated: String::new(),
-            refresh_result: None,
-        }),
+        state: tokio::sync::RwLock::new(crate::State::new(vec![], String::new(), String::new())),
         up: 0.into(),
         down: 0.into(),
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -101,6 +95,27 @@ async fn direct_loopback_without_managed_interface() {
     assert!(crate::direct::udp(&app, "127.0.0.1", 53).await.is_err());
 }
 
+#[test]
+fn state_index_tracks_replaced_and_taken_nodes() {
+    let first = parse(&["socks5://127.0.0.1:1080#one".to_owned()]).unwrap();
+    let mut state = crate::State::new(first, "one".into(), String::new());
+    assert!(state.has_node("one"));
+    assert_eq!(state.current().unwrap().server, "127.0.0.1:1080");
+    let second = parse(&["socks5://127.0.0.1:1081#two".to_owned()]).unwrap();
+    state.set_nodes(second);
+    assert!(!state.has_node("one"));
+    assert!(state.node("one").is_none());
+    assert_eq!(state.node("two").unwrap().server, "127.0.0.1:1081");
+    assert!(state.current().is_none());
+    let taken = state.take_nodes();
+    assert_eq!(taken.len(), 1);
+    assert!(!state.has_node("two"));
+    assert!(state.nodes.is_empty());
+    state.active = "two".into();
+    state.set_nodes(taken);
+    assert_eq!(state.current().unwrap().server, "127.0.0.1:1081");
+}
+
 #[tokio::test]
 async fn managed_aliases_are_checked_and_preserved() {
     let entries = vec![
@@ -115,7 +130,10 @@ async fn managed_aliases_are_checked_and_preserved() {
 
 #[tokio::test]
 async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::AtomicUsize},
+    };
     let entries = vec![
         "tsubasa://fixture@127.0.0.1:443#A".to_owned(),
         "tsubasa://fixture@localhost:443#B".to_owned(),
@@ -123,12 +141,16 @@ async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
         "tsubasa://fixture@localhost:8443#D".to_owned(),
     ];
     let table = Arc::new(HashMap::from([("localhost", "127.0.0.1")]));
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = lookups.clone();
     let pinned = crate::nodes::pin_nodes_with(
         crate::nodes::parse(&entries).unwrap(),
         |node| node.name != "C",
         move |host| {
             let table = table.clone();
+            let lookups = counted.clone();
             async move {
+                lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 table
                     .get(host.as_str())
                     .ok_or("node DNS failed")?
@@ -139,6 +161,7 @@ async fn managed_pinning_resolves_in_order_and_drops_optional_failures() {
     )
     .await
     .unwrap();
+    assert_eq!(lookups.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(
         pinned
             .iter()

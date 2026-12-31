@@ -281,14 +281,17 @@ pub async fn associate(
                 if flows.get(key).is_some_and(|tx| tx.is_closed()) {
                     flows.remove(key);
                 }
-                if !flows.contains_key(key) {
-                    if flows.len()>=32 {continue;}
-                    let (tx,rx)=mpsc::channel(64);
-                    flows.insert(key.to_vec(),tx);
-                    tasks.spawn(route_flow(router.clone(),m,key.to_vec(),socket.clone(),rx));
-                }
-                if let Ok(permit) = flows[key].try_reserve() {
-                    permit.send(buf[end..n].to_vec());
+                if let Some(tx) = flows.get_mut(key) {
+                    if let Ok(permit) = tx.try_reserve() {
+                        permit.send(buf[end..n].to_vec());
+                    }
+                } else if flows.len() < 32 {
+                    let (tx, rx) = mpsc::channel(64);
+                    if let Ok(permit) = tx.try_reserve() {
+                        permit.send(buf[end..n].to_vec());
+                    }
+                    flows.insert(key.to_vec(), tx);
+                    tasks.spawn(route_flow(router.clone(), m, key.to_vec(), socket.clone(), rx));
                 }
             }
         }
