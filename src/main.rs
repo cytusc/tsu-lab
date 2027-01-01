@@ -12,6 +12,7 @@ mod tsu;
 mod udp;
 use nodes::Node;
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
@@ -21,12 +22,12 @@ use tokio::{net::TcpListener, sync::RwLock};
 use toml_edit::DocumentMut;
 type Result<T> = std::result::Result<T, &'static str>;
 type App = Arc<Kernel>;
-enum RouteDecision {
+enum RouteDecision<'a> {
     Direct,
     Block,
     Node {
         node: Arc<Node>,
-        host: String,
+        host: Cow<'a, str>,
         lane: Option<String>,
     },
 }
@@ -166,7 +167,7 @@ impl Kernel {
             .unwrap()
             .insert(name.to_owned(), ms.max(1));
     }
-    async fn route(&self, host: &str, _port: u16) -> RouteDecision {
+    async fn route<'a>(&self, host: &'a str, _port: u16) -> RouteDecision<'a> {
         let Some(policy) = self.policy.as_ref() else {
             let state = self.state.read().await;
             if state.is_direct() {
@@ -175,7 +176,7 @@ impl Kernel {
             return match state.current() {
                 Some(node) => RouteDecision::Node {
                     node,
-                    host: host.to_owned(),
+                    host: Cow::Borrowed(host),
                     lane: None,
                 },
                 None => RouteDecision::Block,
@@ -218,23 +219,27 @@ impl Kernel {
     }
 }
 
-async fn resolve_tunnel(policy: &policy::Policy, node: &Arc<Node>, host: &str) -> String {
+async fn resolve_tunnel<'a>(
+    policy: &policy::Policy,
+    node: &Arc<Node>,
+    host: &'a str,
+) -> Cow<'a, str> {
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return host.to_owned();
+        return Cow::Borrowed(host);
     }
     if node.remote_dns() {
         // Native protocols resolve on the proxy server (mihomo/sing-box
         // behavior). Local tunnel DNS would add a blocking DNS round trip
         // through the node before every new domain; names_auto already
         // records domestic answers for the names view.
-        return host.to_owned();
+        return Cow::Borrowed(host);
     }
     match policy.resolve_tunnel(node, host).await {
         Some(ips) => match ips.first() {
-            Some(ip) => ip.to_string(),
-            None => host.to_owned(),
+            Some(ip) => Cow::Owned(ip.to_string()),
+            None => Cow::Borrowed(host),
         },
-        None => host.to_owned(),
+        None => Cow::Borrowed(host),
     }
 }
 

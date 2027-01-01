@@ -93,6 +93,8 @@ cargo build --release --locked
 
 从 Actions 下载对应架构的产物，先用 `sha256sum -c tsu-lab-linux-<架构>.tar.gz.sha256` 校验压缩包；解压进入包目录后执行 `sha256sum -c SHA256SUMS` 和 `./tsu-lab --config example.toml --check`。检查命令使用合成配置，不启动代理或接管路由。
 
+ARM64 小主机的线程数、glibc arena 参数及隔离回环数据见 [Linux 运行参数实测](docs/linux-runtime-tuning.md)，真实 VLESS/VMess 节点的限速对照见 [真实订阅负载验证](docs/linux-real-subscription.md)。当前保留默认线程数；可选分配器参数主要减少虚拟地址空间，尚未证实速度提升。后续代码改动及覆盖范围见 [转发性能候选](docs/performance-candidate.md)，其收益需用候选构建单独验证。
+
 ## Windows x64 独立包
 
 在上述原生构建环境中构建 Release，然后从仓库根目录执行打包。打包脚本使用显式指定的当前 Release 产物，输出到新目录，并生成 ZIP 和 `SHA256SUMS`。包内包含回环代理模式需要的文件。Windows TUN 所需的 `wintun.dll` 由部署环境单独提供。

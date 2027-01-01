@@ -20,6 +20,10 @@ pub type Stream = Box<dyn Pipe>;
 pub enum Outbound {
     Native(Box<dyn ProxyConn>),
     Stream(Stream),
+    /// A concrete direct TCP socket: the relay splits it with `into_split()`
+    /// (lock-free `OwnedReadHalf`/`OwnedWriteHalf`) instead of erasing it to
+    /// `Box<dyn Pipe>` and taking the generic split's shared lock on each poll.
+    Tcp(tokio::net::TcpStream),
 }
 pub enum Engine {
     Native(Arc<dyn Proxy>),
@@ -1027,6 +1031,7 @@ impl Node {
         match self.dial_conn(host, port).await? {
             Outbound::Native(conn) => Ok(Box::new(conn) as Stream),
             Outbound::Stream(stream) => Ok(stream),
+            Outbound::Tcp(tcp) => Ok(Box::new(tcp) as Stream),
         }
     }
     /// Derives per-node probe secrets outside the measured round trip.

@@ -1,7 +1,4 @@
-use crate::{
-    App, Connection,
-    nodes::{Outbound, Stream},
-};
+use crate::{App, Connection, nodes::Outbound};
 use bytes::{BufMut, BytesMut};
 use std::{
     io,
@@ -134,18 +131,79 @@ async fn request(
 const PUMP_INITIAL_CAP: usize = 4 * 1024;
 const PUMP_MAX_CAP: usize = 64 * 1024;
 
+/// Recycle only the initial 4 KiB slabs used by short connections. Grown
+/// slabs are discarded so cached payload capacity stays at most 128 KiB.
+/// Contention falls back to the allocator instead of blocking a Tokio worker;
+/// the pool is touched only when a pump starts and when its future is dropped.
+const SLAB_POOL_LIMIT: usize = 32;
+
+struct SlabPool {
+    free: std::sync::Mutex<Vec<BytesMut>>,
+}
+
+impl SlabPool {
+    const fn new() -> Self {
+        Self {
+            free: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> PooledSlab<'_> {
+        let cached = self.free.try_lock().ok().and_then(|mut free| free.pop());
+        PooledSlab {
+            buf: cached.unwrap_or_else(|| BytesMut::with_capacity(PUMP_INITIAL_CAP)),
+            pool: self,
+        }
+    }
+
+    fn give(&self, mut buf: BytesMut) {
+        if buf.capacity() != PUMP_INITIAL_CAP {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut free) = self.free.try_lock()
+            && free.len() < SLAB_POOL_LIMIT
+        {
+            free.push(buf);
+        }
+    }
+}
+
+static SLAB_POOL: SlabPool = SlabPool::new();
+
+/// Returns an eligible slab on completion, I/O errors and future cancellation.
+struct PooledSlab<'a> {
+    buf: BytesMut,
+    pool: &'a SlabPool,
+}
+
+impl Drop for PooledSlab<'_> {
+    fn drop(&mut self) {
+        self.pool.give(std::mem::take(&mut self.buf));
+    }
+}
+
 async fn pump(
+    r: impl AsyncReadExt + Unpin,
+    w: impl AsyncWriteExt + Unpin,
+    n: &std::sync::atomic::AtomicU64,
+) -> io::Result<()> {
+    pump_with_pool(r, w, n, &SLAB_POOL).await
+}
+
+async fn pump_with_pool(
     mut r: impl AsyncReadExt + Unpin,
     mut w: impl AsyncWriteExt + Unpin,
     n: &std::sync::atomic::AtomicU64,
+    pool: &SlabPool,
 ) -> io::Result<()> {
-    let mut buf = BytesMut::with_capacity(PUMP_INITIAL_CAP);
+    let mut slab = pool.take();
     loop {
-        let size = r.read_buf(&mut buf).await?;
+        let size = r.read_buf(&mut slab.buf).await?;
         if size == 0 {
             return w.shutdown().await;
         }
-        let mut remaining = &buf[..];
+        let mut remaining = &slab.buf[..];
         while !remaining.is_empty() {
             let written = w.write(remaining).await?;
             if written == 0 {
@@ -158,14 +216,15 @@ async fn pump(
         // is a sustained flow: double the slab (up to `PUMP_MAX_CAP`) so bulk
         // transfers converge on full-sized reads in a few iterations. Short
         // handshakes stay on the small initial slab.
-        let grow = size >= buf.capacity() / 2 && buf.capacity() < PUMP_MAX_CAP;
-        buf.clear();
+        let cap = slab.buf.capacity();
+        let grow = size >= cap / 2 && cap < PUMP_MAX_CAP;
+        slab.buf.clear();
         if grow {
-            let target = (buf.capacity().saturating_mul(2)).min(PUMP_MAX_CAP);
-            if target > buf.capacity() {
+            let target = (cap.saturating_mul(2)).min(PUMP_MAX_CAP);
+            if target > cap {
                 // `reserve` guarantees `capacity - len >= additional`; with
                 // `len == 0` after `clear()`, pass the absolute target size.
-                buf.reserve(target);
+                slab.buf.reserve(target);
             }
         }
     }
@@ -298,7 +357,7 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
             }
             crate::RouteDecision::Direct => crate::direct::tcp(&app, &host, port)
                 .await
-                .map(|stream| (Outbound::Stream(Box::new(stream) as Stream), None))
+                .map(|stream| (Outbound::Tcp(stream), None))
                 .map_err(|error| error.to_string()),
             crate::RouteDecision::Node {
                 node,
@@ -330,12 +389,20 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     };
     write.write_all(reply).await?;
-    let target = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    if let Some(node) = &node {
+    // Only proxied connections are tracked in `connections`; direct ones skip
+    // the remote label allocation and the global lock on both insert and drop.
+    struct Entry(App, std::net::SocketAddr);
+    impl Drop for Entry {
+        fn drop(&mut self) {
+            self.0.connections.lock().unwrap().remove(&self.1);
+        }
+    }
+    let _entry = if let Some(node) = &node {
+        let target = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let domain = if host.parse::<std::net::IpAddr>().is_ok() {
             None
         } else {
@@ -354,17 +421,20 @@ async fn serve(mut c: TcpStream, app: App) -> io::Result<()> {
         let mut connections = app.connections.lock().unwrap();
         connections.insert(local, (node.clone(), entry));
         app.total_connections.fetch_add(1, Ordering::Relaxed);
-    }
-    struct Entry(App, std::net::SocketAddr);
-    impl Drop for Entry {
-        fn drop(&mut self) {
-            self.0.connections.lock().unwrap().remove(&self.1);
-        }
-    }
-    let _entry = Entry(app.clone(), local);
+        Some(Entry(app.clone(), local))
+    } else {
+        None
+    };
     match remote {
         Outbound::Stream(mut stream) => {
             let (mut x, mut y) = tokio::io::split(&mut stream);
+            tokio::try_join!(
+                pump(&mut read, &mut y, &app.up),
+                pump(&mut x, &mut write, &app.down)
+            )?;
+        }
+        Outbound::Tcp(stream) => {
+            let (mut x, mut y) = stream.into_split();
             tokio::try_join!(
                 pump(&mut read, &mut y, &app.up),
                 pump(&mut x, &mut write, &app.down)
@@ -434,11 +504,16 @@ mod tests {
             let mut payload = [0; 8];
             peer.read_exact(&mut payload).await.unwrap();
             assert_eq!(&payload, b"outbound");
+            client.shutdown().await.unwrap();
+            let mut tail = Vec::new();
+            peer.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty(), "client FIN must reach the target");
+            // The reverse half stays usable after the client closes its write half.
             peer.write_all(b"response").await.unwrap();
+            peer.shutdown().await.unwrap();
             client.read_exact(&mut payload).await.unwrap();
             assert_eq!(&payload, b"response");
-            client.shutdown().await.unwrap();
-            peer.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut payload).await.unwrap(), 0);
             worker.await.unwrap().unwrap();
             assert_eq!(app.up.load(Ordering::Relaxed), 8);
             assert_eq!(app.down.load(Ordering::Relaxed), 8);
@@ -758,5 +833,125 @@ mod tests {
         let got = sink.await.unwrap();
         assert_eq!(got, expected);
         assert_eq!(counter.load(Ordering::Relaxed), expected.len() as u64);
+    }
+
+    #[test]
+    fn slab_pool_reuses_cleared_initial_capacity_and_bounds_retention() {
+        let pool = SlabPool::new();
+        let mut slab = pool.take();
+        slab.buf.extend_from_slice(b"previous connection");
+        let ptr = slab.buf.as_ptr();
+        drop(slab);
+        let reused = pool.take();
+        assert_eq!(reused.buf.capacity(), PUMP_INITIAL_CAP);
+        assert_eq!(reused.buf.as_ptr(), ptr);
+        assert!(reused.buf.is_empty());
+        drop(reused);
+        for _ in 0..SLAB_POOL_LIMIT + 5 {
+            pool.give(BytesMut::with_capacity(PUMP_INITIAL_CAP));
+        }
+        let free = pool.free.lock().unwrap();
+        assert_eq!(free.len(), SLAB_POOL_LIMIT);
+        assert_eq!(
+            free.iter().map(BytesMut::capacity).sum::<usize>(),
+            PUMP_INITIAL_CAP * SLAB_POOL_LIMIT
+        );
+    }
+
+    #[test]
+    fn slab_pool_drops_non_initial_capacities_and_skips_contention() {
+        let pool = SlabPool::new();
+        for cap in [0, PUMP_INITIAL_CAP / 2, 8 * 1024, 16 * 1024, PUMP_MAX_CAP] {
+            pool.give(BytesMut::with_capacity(cap));
+        }
+        assert!(pool.free.lock().unwrap().is_empty());
+        let free = pool.free.lock().unwrap();
+        // Neither operation waits for the held lock.
+        let slab = pool.take();
+        assert_eq!(slab.buf.capacity(), PUMP_INITIAL_CAP);
+        drop(slab);
+        assert!(free.is_empty());
+    }
+
+    struct ShortWrite {
+        accepted: Vec<u8>,
+        limit: usize,
+        shutdown: bool,
+    }
+
+    impl tokio::io::AsyncWrite for ShortWrite {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let n = self.limit.min(buf.len());
+            self.accepted.extend_from_slice(&buf[..n]);
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.shutdown = true;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_pump_handles_partial_writes_and_write_zero() {
+        let pool = SlabPool::new();
+        for limit in [3, 0] {
+            let counter = std::sync::atomic::AtomicU64::new(0);
+            let mut writer = ShortWrite {
+                accepted: Vec::new(),
+                limit,
+                shutdown: false,
+            };
+            let result =
+                pump_with_pool(&b"partial write payload"[..], &mut writer, &counter, &pool).await;
+            if limit == 0 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+                assert_eq!(counter.load(Ordering::Relaxed), 0);
+                assert!(!writer.shutdown);
+            } else {
+                result.unwrap();
+                assert_eq!(writer.accepted, b"partial write payload");
+                assert_eq!(
+                    counter.load(Ordering::Relaxed),
+                    writer.accepted.len() as u64
+                );
+                assert!(writer.shutdown);
+            }
+            let free = pool.free.lock().unwrap();
+            assert_eq!(free.len(), 1);
+            assert!(free[0].is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_pump_returns_slab_when_cancelled_during_read() {
+        let pool = SlabPool::new();
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let (_writer, reader) = tokio::io::duplex(64);
+        let mut future = Box::pin(pump_with_pool(reader, tokio::io::sink(), &counter, &pool));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(future.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(pool.free.lock().unwrap().is_empty());
+        drop(future);
+        let free = pool.free.lock().unwrap();
+        assert_eq!(free.len(), 1);
+        assert!(free[0].is_empty());
     }
 }

@@ -105,6 +105,10 @@ fn egress(app: &crate::Kernel) -> io::Result<Egress> {
 }
 
 pub async fn tcp(app: &crate::Kernel, host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
+    // IP literals already skip DNS; connect without the intermediate Arc/Vec.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return connect_one(app, ip, port).await;
+    }
     let ips = targets(app, host).await?;
     let primary = connect_all(app, ips.iter().copied(), port);
     let Some(policy) = app.policy.as_ref().filter(|policy| {
