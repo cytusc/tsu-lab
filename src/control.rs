@@ -790,6 +790,55 @@ mod tests {
         response_json(status(Shared(app)).await).await
     }
 
+    #[tokio::test]
+    async fn tsui_proxy_contract_keeps_named_nodes_when_default_is_direct() {
+        let mut kernel = crate::tests::direct_kernel();
+        kernel.state = RwLock::new(State::new(
+            nodes::parse(&["socks5://127.0.0.1:15100#fixture".to_owned()]).unwrap(),
+            "fixture".into(),
+            String::new(),
+        ));
+        let app = Arc::new(kernel);
+        let before = status_json(app.clone()).await;
+        assert_eq!(
+            before["version"],
+            concat!("tsu-lab-", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(before["exits"], json!(["fixture"]));
+        assert_eq!(before["protocol"], "socks5");
+        assert_eq!(before["tun"], false);
+        assert!(before["stats"]["bytes_up"].is_u64());
+        assert!(before["stats"]["total_connections"].is_u64());
+        assert_eq!(
+            switch(
+                Shared(app.clone()),
+                Query(HashMap::from([("exit".into(), "direct".into()),]))
+            )
+            .await,
+            Code::OK
+        );
+        let direct = status_json(app.clone()).await;
+        assert_eq!(direct["active"], "direct");
+        assert_eq!(direct["active_valid"], true);
+        assert_eq!(direct["protocol"], "direct");
+        assert_eq!(direct["exits"], before["exits"]);
+        assert_eq!(direct["servers"][0]["name"], "fixture");
+        assert_eq!(direct["servers"][0]["in_use"], false);
+        let config = response_json(fields(Shared(app.clone())).await).await;
+        assert_eq!(config["mode"], "proxy");
+        assert_eq!(config["active"], "direct");
+        assert_eq!(config["nodes"], json!(["fixture"]));
+        assert_eq!(
+            switch(
+                Shared(app.clone()),
+                Query(HashMap::from([("exit".into(), "missing".into()),]))
+            )
+            .await,
+            Code::NOT_FOUND
+        );
+        assert_eq!(status_json(app).await["active"], "direct");
+    }
+
     fn connection(local: &str, exit: &str, lane: Option<&str>) -> Connection {
         Connection {
             proto: "tcp",

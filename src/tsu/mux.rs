@@ -1,5 +1,9 @@
 //! One owner of the socket, packet sequence space, retransmissions and FEC per TCP session.
+mod feedback;
+mod send_control;
 use super::{RECEIVE_WINDOW, RelayStream, Session, invalid, put, take, uv};
+use feedback::Feedback;
+use send_control::SendControl;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::poll_fn,
@@ -17,12 +21,11 @@ use tokio::{
 const MAX_STREAMS: usize = 32;
 const CONNECTION_WINDOW: u64 = 32 << 20;
 const IDLE: Duration = Duration::from_secs(20);
-const MAX_INFLIGHT_DATA: usize = 128;
-const MAX_INFLIGHT_TOTAL: usize = 192;
 const MAX_RECV_BATCH: usize = 32;
 const MAX_REUSABLE_FRAMES: usize = 64;
 const MAX_RETRIES: u8 = 8;
 const MAX_RETRANSMIT_BATCH: usize = 16;
+const MAX_TRACKED_PACKETS: usize = 2048 + 64;
 
 struct Rtt {
     srtt: Option<Duration>,
@@ -71,6 +74,58 @@ struct PendingPacket {
     sent_at: Instant,
     retransmit_at: Instant,
     retries: u8,
+    data: bool,
+}
+
+impl PendingPacket {
+    fn expedite(&mut self, now: Instant, rtt: Duration) {
+        let grace = (rtt / 8).clamp(Duration::from_millis(2), Duration::from_millis(25));
+        self.retransmit_at = self.retransmit_at.min((self.sent_at + grace).max(now));
+    }
+}
+
+// Require advancing evidence, not copies of one ACK, before repairing a hole.
+#[derive(Default)]
+struct GapLoss {
+    cutoff: u64,
+    top: u64,
+    reports: u8,
+    repaired: bool,
+}
+
+impl GapLoss {
+    fn observe(&mut self, top: u64, cutoff: u64) -> Option<u64> {
+        if cutoff < self.cutoff {
+            return None; // Delayed feedback cannot reopen an old loss episode.
+        }
+        if cutoff != self.cutoff {
+            *self = Self {
+                cutoff,
+                ..Self::default()
+            };
+        }
+        if top <= cutoff || top <= self.top {
+            return None;
+        }
+        self.top = top;
+        self.reports = self.reports.saturating_add(1);
+        if self.reports >= 3 && !self.repaired {
+            self.repaired = true;
+            Some(cutoff)
+        } else {
+            None
+        }
+    }
+}
+
+fn tally_edges(p: &mut &[u8], sent: u64) -> io::Result<(u64, u64)> {
+    let top = uv(p)?;
+    let settled_gap = uv(p)?;
+    let gap = uv(p)?;
+    if top > sent || top == u64::MAX || settled_gap > top + 1 || gap > top + 1 {
+        return Err(invalid());
+    }
+    Ok((top, top + 1 - gap))
 }
 
 pub(super) struct Channel {
@@ -389,7 +444,12 @@ impl Session {
     pub(super) async fn relay(&mut self, mut requests: mpsc::Receiver<Request>) -> io::Result<()> {
         let mut streams = Streams::new();
         let mut pending: BTreeMap<u64, PendingPacket> = BTreeMap::new();
+        let mut pending_data = 0usize;
         let mut rtt = Rtt::new();
+        let mut control = SendControl::new(Instant::now());
+        let mut gap_loss = GapLoss::default();
+        let mut feedback = Feedback::new();
+        let mut sent_since_yield = 0usize;
         let mut pn = 0u64;
         let mut next = 1u64;
         let mut input = [0; 1200];
@@ -410,7 +470,7 @@ impl Session {
         loop {
             streams.flows.retain(|s| !(s.remote_eof && s.eof));
             let idle = streams.flows.is_empty() && pending.is_empty();
-            if idle && !accepting {
+            if idle && !accepting && feedback.deadline().is_none() {
                 return Ok(());
             }
             // Peer keepalives must not pin an unused local session indefinitely.
@@ -421,9 +481,21 @@ impl Session {
                 Instant::now() + Duration::from_secs(120)
             };
             let mut opened = None;
+            let now = Instant::now();
+            let pacing_rtt = rtt.srtt.unwrap_or(Duration::from_millis(100));
+            let paced_at = control.ready_at(now, pacing_rtt);
+            let data_writable =
+                pending_data < control.data_limit() && pending.len() < MAX_TRACKED_PACKETS;
+            // A reduced data window must not withdraw the reserved control channel
+            // from data that was already in flight before congestion was observed.
+            let control_writable = pending.len().saturating_sub(pending_data)
+                < control.total_limit() - control.data_limit()
+                && pending.len() < MAX_TRACKED_PACKETS;
+            let ack_deadline = feedback.deadline();
+            let mut sent_data = false;
             frame.clear();
             tokio::select! {
-                request = requests.recv(), if accepting && streams.flows.len() < MAX_STREAMS && pending.len() < MAX_INFLIGHT_DATA => {
+                request = requests.recv(), if accepting && streams.flows.len() < MAX_STREAMS && control_writable => {
                     let Some(request) = request else {
                         accepting = false;
                         continue;
@@ -434,19 +506,32 @@ impl Session {
                     let stream = streams.open(&request.addr, request.slot, &mut frame);
                     opened = Some((request.reply, stream));
                 }
-                event = poll_fn(|cx| streams.poll(cx, &mut input, pending.len() < MAX_INFLIGHT_DATA)), if !streams.flows.is_empty() && pending.len() < MAX_INFLIGHT_TOTAL => {
+                event = poll_fn(|cx| streams.poll(cx, &mut input, data_writable && paced_at <= now)), if !streams.flows.is_empty() && control_writable => {
+                    sent_data = matches!(event, Event::Send(size) if size > 0);
                     streams.handle(event, &input, &mut frame);
                 }
+                _ = tokio::time::sleep_until(paced_at), if !streams.flows.is_empty() && data_writable && paced_at > now => {}
+                _ = tokio::time::sleep_until(ack_deadline.unwrap_or(deadline)), if ack_deadline.is_some() => {}
                 _ = tokio::time::sleep_until(timer), if !pending.is_empty() => {
                     let now = Instant::now();
                     let mut sent = 0usize;
                     let mut next_deadline: Option<Instant> = None;
                     for pkt in pending.values_mut() {
+                        if pkt.data && pkt.retransmit_at <= now {
+                            let ready = control.ready_at(now, pacing_rtt);
+                            if ready > now {
+                                pkt.retransmit_at = ready;
+                            }
+                        }
                         if pkt.retransmit_at <= now && sent < MAX_RETRANSMIT_BATCH {
                             if pkt.retries >= MAX_RETRIES {
                                 return Err(ErrorKind::TimedOut.into());
                             }
                             self.send(&pkt.bytes).await?;
+                            if pkt.data {
+                                control.lost(now, pacing_rtt);
+                                control.sent(now, pacing_rtt);
+                            }
                             pkt.retries += 1;
                             let backoff =
                                 (rtt.rto() * (1u32 << pkt.retries.min(3))).min(Rtt::MAX_RTO);
@@ -472,7 +557,6 @@ impl Session {
                 }
                 size = self.socket.recv(&mut wire) => {
                     let mut next_size = size?;
-                    let mut needs_ack = false;
                     let mut handled = 0;
                     loop {
                         if let Some(mut p) = self.open(&mut wire[..next_size]) {
@@ -485,18 +569,14 @@ impl Session {
                                 }
                                 if feedback.first() == Some(&13) {
                                     feedback = &feedback[1..];
-                                    let top = uv(&mut feedback)?;
-                                    uv(&mut feedback)?;
-                                    let gap = uv(&mut feedback)?;
-                                    if top > pn || gap > top + 1 {
-                                        return Err(invalid());
-                                    }
+                                    let (top, cutoff) = tally_edges(&mut feedback, pn)?;
                                     let before = pending.len();
-                                    let cutoff = top + 1 - gap;
                                     let now = Instant::now();
                                     let mut rtt_sample: Option<Duration> = None;
+                                    let mut acknowledged_data = 0;
                                     while pending.first_key_value().is_some_and(|(&seq, _)| seq < cutoff) {
                                         let (_, pkt) = pending.pop_first().unwrap();
+                                        acknowledged_data += usize::from(pkt.data);
                                         // Karn's algorithm: only sample RTT from non-retransmitted packets.
                                         if pkt.retries == 0 {
                                             rtt_sample = Some(now.saturating_duration_since(pkt.sent_at));
@@ -505,8 +585,19 @@ impl Session {
                                             reusable_frames.push(pkt.bytes);
                                         }
                                     }
+                                    pending_data -= acknowledged_data;
+                                    control.acknowledged(acknowledged_data);
                                     if let Some(sample) = rtt_sample {
                                         rtt.update(sample);
+                                    }
+                                    if let Some(missing) = gap_loss.observe(top, cutoff)
+                                        && let Some(pkt) = pending.get_mut(&missing)
+                                        && pkt.retries == 0
+                                    {
+                                        // Keep a young hole scheduled even when no further ACK arrives.
+                                        // The timer path applies the same pacing budget as other recovery.
+                                        pkt.expedite(now, pacing_rtt);
+                                        timer = timer.min(pkt.retransmit_at);
                                     }
                                     if pending.len() < before {
                                         timer = pending
@@ -522,6 +613,7 @@ impl Session {
                                 let mut incoming = Some(p);
                                 loop {
                                     let rebuilt;
+                                    let recovered_packet = incoming.is_none();
                                     let packet = if let Some(packet) = incoming.take() {
                                         packet
                                     } else if let Some(packet) = recovered.pop() {
@@ -541,6 +633,7 @@ impl Session {
                                     stripes.advance(base);
                                     next = next.max(base);
                                     if seq < next || !seen.insert(seq) {
+                                        feedback.received(if recovered_packet { 0 } else { seq }, largest, next, Instant::now(), pacing_rtt);
                                         continue;
                                     }
                                     while !p.is_empty() {
@@ -548,9 +641,10 @@ impl Session {
                                             ty @ (1 | 3 | 4 | 14) => streams.process(ty, &mut p)?,
                                             6 => {}
                                             9 => {
-                                                for _ in 0..3 {
-                                                    uv(&mut p)?;
-                                                }
+                                                let seq = uv(&mut p)?;
+                                                let every = uv(&mut p)?;
+                                                let delay_micros = uv(&mut p)?;
+                                                feedback.configure(seq, every, delay_micros);
                                             }
                                             11 => {
                                                 let index = uv(&mut p)?;
@@ -564,14 +658,14 @@ impl Session {
                                             _ => return Err(invalid()),
                                         }
                                     }
-                                }
-                                while let Some(seq) = seen.first().copied().filter(|seq| *seq <= next) {
-                                    seen.pop_first();
-                                    if seq == next {
-                                        next += 1;
+                                    while let Some(seq) = seen.first().copied().filter(|seq| *seq <= next) {
+                                        seen.pop_first();
+                                        if seq == next {
+                                            next += 1;
+                                        }
                                     }
+                                    feedback.received(if recovered_packet { 0 } else { seq }, largest, next, Instant::now(), pacing_rtt);
                                 }
-                                needs_ack = true;
                             }
                         }
                         handled += 1;
@@ -584,24 +678,31 @@ impl Session {
                             Err(e) => return Err(e),
                         }
                     }
-                    if needs_ack {
-                        report.clear();
-                        report.push(13);
-                        put(&mut report, largest);
-                        put(&mut report, 0);
-                        put(&mut report, largest + 1 - next);
-                        if next <= largest {
-                            stripes.report(&mut report, largest, next)
-                        } else {
-                            report.push(0)
-                        }
-                        ack.clear();
-                        ack.push(0);
-                        put(&mut ack, report.len() as u64);
-                        ack.extend_from_slice(&report);
-                        self.send(&ack).await?;
+                    if handled >= MAX_RECV_BATCH {
+                        // Bound work in one task turn while bulk traffic fills the socket.
+                        tokio::task::yield_now().await;
                     }
                 }
+            }
+            let now = Instant::now();
+            if feedback.ready(now) {
+                let settled = feedback.settled(largest, next, now, pacing_rtt);
+                report.clear();
+                report.push(13);
+                put(&mut report, largest);
+                put(&mut report, largest + 1 - settled);
+                put(&mut report, largest + 1 - next);
+                if next <= largest {
+                    stripes.report(&mut report, largest, next);
+                } else {
+                    report.push(0);
+                }
+                ack.clear();
+                ack.push(0);
+                put(&mut ack, report.len() as u64);
+                ack.extend_from_slice(&report);
+                self.send(&ack).await?;
+                feedback.sent(now);
             }
             streams.update_window(&mut frame);
             if !frame.is_empty() {
@@ -620,6 +721,11 @@ impl Session {
                     timer = retransmit_at;
                 }
                 self.send(&packet).await?;
+                if sent_data {
+                    pending_data += 1;
+                    control.sent(now, pacing_rtt);
+                    sent_since_yield += 1;
+                }
                 pending.insert(
                     pn,
                     PendingPacket {
@@ -627,10 +733,15 @@ impl Session {
                         sent_at: now,
                         retransmit_at,
                         retries: 0,
+                        data: sent_data,
                     },
                 );
                 if let Some((reply, stream)) = opened {
                     let _ = reply.send(stream);
+                }
+                if sent_since_yield >= 128 {
+                    sent_since_yield = 0;
+                    tokio::task::yield_now().await;
                 }
             }
         }

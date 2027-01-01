@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## 0.1.5（dev 候选）
+
+- 按官方 Tsubasa 314.67 调整单路径发送窗口、节奏和接收反馈，修复年轻缺口恢复排期及尾 ACK 退出条件；保持控制接口和配置格式兼容。
+- 补充 TSUI 状态、直连切换和配置字段契约回归。原生 proxy 与 Linux 外置 TUN 桥分别报告运行模式。
+- 对照测试的收益随平台和网络条件变化，含 Linux 低 RTT 与 Windows 受损链路吞吐回退；见 [传输调优记录](docs/tsu-transport-tuning.md)。
+
 - Tsubasa TCP 支持同节点多流复用、独立取消与流控、满载扩容和空闲回收。修复重传分片重叠时遗漏后续字节的问题。
 - Trojan 增加自定义 ALPN、客户端指纹和 gRPC Gun 支持。固定 meow-proxy 0.33.3，修复 Hysteria2 域名 UDP 回包。
 - 增加 IPv6-only 域名解析、普通 TCP 直连双栈竞速和按出口合并的 DNS 查询，修复普通代理直连和 IPv6 策略。

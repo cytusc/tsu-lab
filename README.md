@@ -19,7 +19,7 @@
 
 Trojan 的 URI 可使用 `fp`、`alpn`，gRPC 还支持 `serviceName`、`authority` 和 `mode=gun`。YAML 对应 `client-fingerprint`、`alpn` 列表和 `grpc-opts` 下的 `grpc-service-name`、`grpc-authority`。不支持 Multi 模式或与传输冲突的 ALPN。扩展路径拒绝未接入的 ECH、证书固定、其他拨号器和网卡选项，避免静默忽略限制。
 
-Tsubasa TCP 按节点复用单路径会话，每个会话最多承载 32 条并发流，满载时再建立会话。待确认帧清空且没有活动流时，空闲约 20 秒回收会话。服务端需要支持 v2 和 CapStream。UDP 目标仍使用独立会话并要求 CapDatagram。多路径、混合后量子握手、312 短头和发送端 FEC 见路线图。接收 FEC 每条带最多 256 个数据包，修复符号上限为 `2*k+8`。
+Tsubasa TCP 的发送节奏、拥塞窗口和接收反馈按官方 `314.67` 更新，参见 [TSU 单路径流传输调优](docs/tsu-transport-tuning.md)。按节点复用单路径会话，每个会话最多承载 32 条并发流，满载时再建立会话。待确认帧清空且没有活动流时，空闲约 20 秒回收会话。服务端需要支持 v2 和 CapStream。UDP 目标仍使用独立会话并要求 CapDatagram。多路径、混合后量子握手、312 短头和发送端 FEC 见路线图。接收 FEC 每条带最多 256 个数据包，修复符号上限为 `2*k+8`。
 
 ## 在 Windows 构建
 

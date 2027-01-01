@@ -107,6 +107,76 @@ async fn overlapping_retransmissions_keep_the_suffix_and_fin() {
 }
 
 #[test]
+fn gap_repair_requires_advancing_feedback_and_fires_once_per_hole() {
+    let mut loss = GapLoss::default();
+    assert_eq!(loss.observe(8, 3), None);
+    for _ in 0..16 {
+        assert_eq!(loss.observe(8, 3), None);
+    }
+    assert_eq!(loss.observe(9, 3), None);
+    assert_eq!(loss.observe(10, 3), Some(3));
+    assert_eq!(loss.observe(11, 3), None);
+    assert_eq!(loss.observe(20, 2), None); // Stale ACK cannot reopen the hole.
+    assert_eq!(loss.observe(20, 5), None);
+    assert_eq!(loss.observe(21, 5), None);
+    assert_eq!(loss.observe(22, 5), Some(5));
+}
+
+#[test]
+fn young_gap_schedules_recovery_without_another_feedback_packet() {
+    let now = Instant::now();
+    let mut packet = PendingPacket {
+        bytes: vec![1],
+        sent_at: now,
+        retransmit_at: now + Duration::from_millis(400),
+        retries: 0,
+        data: true,
+    };
+    let mut loss = GapLoss::default();
+    assert_eq!(loss.observe(8, 3), None);
+    assert_eq!(loss.observe(9, 3), None);
+    assert_eq!(loss.observe(10, 3), Some(3));
+    packet.expedite(now + Duration::from_millis(1), Duration::from_millis(80));
+    assert_eq!(packet.retransmit_at, now + Duration::from_millis(10));
+    // The timer is armed independently of whether any further evidence arrives.
+    assert_eq!(loss.observe(11, 3), None);
+    packet.expedite(now + Duration::from_millis(4), Duration::from_millis(80));
+    assert_eq!(packet.retransmit_at, now + Duration::from_millis(10));
+    packet.expedite(now + Duration::from_millis(20), Duration::from_millis(80));
+    assert_eq!(packet.retransmit_at, now + Duration::from_millis(10));
+}
+
+#[test]
+fn contiguous_feedback_does_not_trigger_gap_repair() {
+    let mut loss = GapLoss::default();
+    for top in 1..100 {
+        assert_eq!(loss.observe(top, top + 1), None);
+    }
+}
+
+#[test]
+fn tally_distances_are_bounded_independently_before_state_updates() {
+    for (top, settled, gap, valid) in [
+        (8, 0, 9, true),
+        (8, 9, 0, true),
+        (8, 10, 0, false),
+        (8, 0, 10, false),
+        (9, 0, 0, false),
+    ] {
+        let mut encoded = Vec::new();
+        for value in [top, settled, gap] {
+            put(&mut encoded, value);
+        }
+        let result = tally_edges(&mut encoded.as_slice(), 8);
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert_eq!(result.unwrap(), (top, top + 1 - gap));
+        }
+    }
+    assert!(tally_edges(&mut &[8, 0][..], 8).is_err());
+}
+
+#[test]
 fn adaptive_rtt_estimator_clamps_and_converges() {
     let mut rtt = Rtt::new();
     assert_eq!(rtt.rto(), Rtt::INITIAL_RTO);
